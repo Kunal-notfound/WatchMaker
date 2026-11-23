@@ -2,7 +2,7 @@
 
 **Snapshot:** `4f53861` (local `main`, three commits ahead of `origin/main`;
 nothing pushed), plus **Increment A and Phases 1–4** in the working tree
-(uncommitted). 161 Python tests and the Node UI smoke suite pass on this tree.
+(uncommitted). 222 Python tests and the Node UI smoke suite pass on this tree.
 
 **Implementation log:** Increments A and Phases 1–4 are implemented in the
 working tree. The scorecard rows for the affected areas are updated to ✅ or ◐
@@ -14,10 +14,20 @@ for context; sections marked **Delivered** describe what is now present.
 tables in `store.py`, and backend-only APIs in `api.py` now provide typed
 references, pixel-to-mm and homography calibration, deterministic feature
 extraction, provenance/confidence/uncertainty records, and explicit unknown
-states. This is evidence management only: it does not yet reconstruct geometry,
-compare references to models, or mutate the canonical `Spec`. See
-`docs/PHASE1_MEASUREMENT_FOUNDATION.md` for the architecture, API, limitations,
-tests and reproducible example.
+states. This is evidence management only: it does not by itself reconstruct
+geometry. See `docs/PHASE1_MEASUREMENT_FOUNDATION.md` for the architecture, API,
+limitations, tests and reproducible example.
+
+**Reconstruction and engineering support added (Phases 2 and 3 of the reverse-
+engineering roadmap):** `reconstruction.py` adds read-only silhouette comparison,
+review-only spec proposals and bounded deterministic refinement;
+`interference.py` adds assembly metadata, sampled mesh interference and swept-
+volume reports; `kernel.py` is fail-closed about STEP; `calibre_geometry.py`
+reports sourced-only calibre envelopes. All are backend-only and additive: no
+canonical spec change occurs until an explicit, revision-fenced commit through
+the existing `solve -> build_scene -> verify -> Studio.commit` pipeline, and no
+`web/` file was changed. See `docs/PHASE2_RECONSTRUCTION.md` and
+`docs/PHASE3_ENGINEERING.md` for details, limitations and reproducible examples.
 
 **Delivered in this working tree**
 
@@ -28,6 +38,8 @@ tests and reproducible example.
 | 2 | Source-backed movement database: four manufacturer-published calibres, per-field provenance, append-only corrections, migration, search/catalog/detail/propose/compatibility API and Movement tab (`movements.py`, `schema.py`, `api.py`, `web/app.js`) |
 | 3 | Real multi-objective optimisation engine: deterministic candidate field, hard constraints, mixed min/max objectives, Pareto dominance, NSGA-II non-dominated sorting, crowding distance and reproducibility metadata (`optimise.py`) |
 | 4 | Optimisation Lab: selectable scatter axes, frontier/dominated/infeasible split, candidate inspection, baseline diff, constraints, 3D preview, explicit confirm-apply, new-version apply and undo/rollback (`api.py`, `web/app.js`, `web/index.html`, `web/viewer3d.js`) |
+| 2 (reconstruction) | Read-only reference-to-model silhouette comparison, review-only measurement proposals, bounded deterministic refinement and explicit revision-fenced commit (`reconstruction.py`, backend-only `/api/reconstruction/*`, `analysis_reports`) |
+| 3 (engineering) | Assembly metadata, sampled AABB/triangle interference with nested-part detection, swept-volume sampling, sourced-only calibre envelopes and a fail-closed STEP probe (`interference.py`, `kernel.py`, `calibre_geometry.py`, backend-only `/api/engineering/*`) |
 
 **Method:** read the schema, solver, mesh/parts, verifier, optimiser, exporters,
 store, agent tools/planner/chat/knowledge/research, HTTP API, and the web client
@@ -49,7 +61,7 @@ behaviour. Nothing was inferred from the product brief alone.
 
 | Requested area | Status | Short verdict |
 | --- | --- | --- |
-| Image-to-design | ◐ | Images can be uploaded and discussed by a vision model; no structured extraction into the spec |
+| Image-to-design | ◐ | Images can be uploaded/discussed; Phase 1 adds typed evidence/calibration and Phase 2 adds read-only silhouette comparison plus review-only proposals - uncertain image measurements never enter the spec silently |
 | AI design critic | ✅ | Deterministic five-axis rubric with scores, evidence, findings and safe fixes (`critic.py`, `/api/critic`, Critic tab); no LLM-generated numbers |
 | Design variations with explanations | ✅ | Existing variant pipeline, deterministic rationales, preview-before-apply |
 | Conversational component editing | ✅ | Viewer selection resolves to a component scope; mutating tools and the planner refuse out-of-scope fields (`components.py`, focus threading) |
@@ -67,10 +79,10 @@ behaviour. Nothing was inferred from the product brief alone.
 | RAG / source-grounded retrieval | ◐ | Curated lookup plus optional live search with URL/timestamp; no chunked corpus or embeddings |
 | Multi-objective optimisation | ✅ | Five deterministic objectives, hard constraints, reproducible seed/signature and real solver+mesh+verifier per candidate |
 | Pareto frontier | ✅ | Pareto dominance, NSGA-II non-dominated sorting, crowding distance, selectable scatter axes and frontier/dominated split |
-| Tolerance stack / DFM / interference | ◐ | Worst-case stack, DFM, tooth outlines and scene-level missing/orphan/envelope checks; no assembly-wide mesh intersection or supplier constraints |
+| Tolerance stack / DFM / interference | ◐ | Worst-case stack, DFM, tooth outlines plus Phase 3 sampled AABB/triangle interference and swept-volume reports (containment-aware, provenance-labelled); no solid-kernel boolean, certified clearance or supplier constraints |
 | Structural constraints | ✗ | No FEA, stress, deflection or fatigue model |
 | Movement compatibility | ✅ | Structured PASS/WARNING/FAIL/UNKNOWN checks for diameter, height, mounting, stem/crown, dial, hands, date and caseback; UNKNOWN never silently passes |
-| True STEP export | ✗ | Status explicitly reports STEP unavailable without an OCC-style kernel |
+| True STEP export | ✗ | `kernel.probe_step()` validates a real export/re-import before claiming STEP; current environment is `unavailable` and `build.py` still emits mesh formats only |
 | Solid booleans / fillets / chamfers / threads | ◐ | Deterministic mesh chamfers, lens edges and knurls are generated; no B-rep booleans, drafts or real screw threads |
 | True involute gears | ✗ | Exact ratios, presentation-grade cycloidal profiles |
 | BOM / manufacturing docs | ✅ | BOM, process notes, test plan, drawings, manifest hashes |
@@ -79,7 +91,7 @@ behaviour. Nothing was inferred from the product brief alone.
 | Provider usage / cost | ◐ | Token usage is reported when the provider returns it; no price table, aggregation or persistence |
 | Mesh LOD / simplification | ◐ | Low/medium/high geometry presets, capped texture sizes with reuse and per-quality scene cache; no distance-based decimation |
 | Session / project isolation | ✅ | Per-session studio, conversation-scoped design sessions, session-scoped BYOK keys |
-| Cross-layer regression tests | ◐ | 161 Python tests plus UI smoke covering spec→scene→GLB→API→UI; no solid-CAD equivalence assertion |
+| Cross-layer regression tests | ◐ | 222 Python tests plus UI smoke covering spec→scene→GLB→API→UI; Phase 2/3 add report-only reconstruction and interference coverage; no solid-CAD equivalence assertion |
 
 ---
 
@@ -298,9 +310,12 @@ behaviour. Nothing was inferred from the product brief alone.
   better design lies outside the probes.
 - **Structural constraints.** No stress, deflection, fatigue, impact or FEA.
   "Structural" is currently limited to geometric fit and interference.
-- **Assembly-wide interference.** Tooth outlines are checked, but no general
-  part-vs-part mesh intersection or swept-volume check for hands, rotor,
-  caseback, crown/stem and complications.
+- **Assembly-wide interference.** Phase 3 adds a bounded, sampled AABB/triangle
+  interference report and a rigid-Z swept-volume report for hands, including
+  nested-part containment detection. It is explicitly a `calculated_sample`
+  diagnostic: sampling can miss a local contact and there is no solid-kernel
+  boolean, tolerance stack or certified clearance. Calibre-specific geometry is
+  report-only and sourced-gated, not a generated solid.
 - **Supplier/process constraints.** Cost tables are global constants; no supplier
   capability, minimum order, tolerance capability, lead time or process routing.
 - **Tolerance stack sophistication.** Worst-case arithmetic only; no RSS/statistical
@@ -392,7 +407,7 @@ behaviour. Nothing was inferred from the product brief alone.
   repair iterations, streaming timeline events.
 - Token usage is captured from provider responses and surfaced in run results.
 - Spec, solver, geometry, movements, exports, API, optimisation and agent paths
-  have **161 Python tests**; the UI has a headless smoke suite.
+  have **222 Python tests**; the UI has a headless smoke suite.
 - **Delivered — quality tiers.** Low/medium/high geometry presets, per-quality
   scene cache, capped/reused procedural textures and on-demand rendering. These
   are performance hints, not engineering-accuracy settings.
@@ -490,7 +505,7 @@ no changes to geometry or export.
 | Five-axis deterministic critic | `watchcad/critic.py` (proportions, dial legibility, aesthetics, ergonomics, component consistency) | `CriticTests` (ordering, determinism, no mutation, fixes, locks, focus) |
 | Per-axis score, evidence, issues, fixes, provenance | `critique()` report schema | `test_five_axes_are_ordered_and_labelled`, `test_inconsistencies_produce_findings_and_schema_valid_fixes` |
 | `/api/critic` + Critic tab | `watchcad/api.py`, `web/index.html`, `web/app.js`, `web/style.css` | `CriticApiTests`, UI smoke `critic` section |
-| Tests | `tests/test_increment_a.py` (21 tests), `tests/ui_smoke.js` | `python3 -m unittest discover -s tests` → 161 OK across the whole suite; `node tests/ui_smoke.js` → all checks passed |
+| Tests | `tests/test_increment_a.py` (21 tests), `tests/ui_smoke.js` | `python3 -m unittest discover -s tests` → 222 OK across the whole suite; `node tests/ui_smoke.js` → all checks passed |
 
 **Implementation limitations (must stay documented):**
 

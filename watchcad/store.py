@@ -205,6 +205,23 @@ class ConversationStore:
                     ON measurements(reference_id, created_at);
                 CREATE INDEX IF NOT EXISTS measurements_target
                     ON measurements(session_id, target);
+                -- Additive Phase 2/3 analysis reports.  These are reviewable
+                -- artifacts only: they never feed the canonical spec, solver or
+                -- mesh builders directly.
+                CREATE TABLE IF NOT EXISTS analysis_reports (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'report',
+                    reference_id TEXT NOT NULL DEFAULT '',
+                    checksum TEXT NOT NULL DEFAULT '',
+                    revision INTEGER NOT NULL DEFAULT 0,
+                    data TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS analysis_reports_session
+                    ON analysis_reports(session_id, kind, created_at);
+                CREATE INDEX IF NOT EXISTS analysis_reports_reference
+                    ON analysis_reports(reference_id, created_at);
                 """
             )
             columns = {row[1] for row in
@@ -681,6 +698,54 @@ class ConversationStore:
                 "ORDER BY created_at DESC",
                 (session_id, str(reference_id or ""), str(reference_id or ""),
                  str(target or ""), str(target or "")),
+            ).fetchall()
+        return [_loads(row["data"], {}) for row in rows]
+
+    # -- Phase 2/3 analysis reports ---------------------------------------
+    def create_report(self, session_id: str, kind: str, record: dict, *,
+                      reference_id: str = "", checksum: str = "",
+                      revision: int = 0) -> dict:
+        """Persist one reviewable comparison/proposal/engineering report."""
+        item = dict(record or {})
+        report_id = str(item.get("id") or new_id("rpt"))
+        stamp = _now()
+        item["id"] = report_id
+        item["session_id"] = session_id
+        item["kind"] = str(kind or "report")
+        item["reference_id"] = str(reference_id or "")
+        item["checksum"] = str(checksum or "")
+        try:
+            item["revision"] = int(revision)
+        except (TypeError, ValueError):
+            item["revision"] = 0
+        item["created_at"] = item.get("created_at") or stamp
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO analysis_reports "
+                "(id,session_id,kind,reference_id,checksum,revision,data,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (report_id, session_id, item["kind"], item["reference_id"],
+                 item["checksum"], item["revision"], _json(item),
+                 float(item["created_at"])),
+            )
+        return self.get_report(report_id) or item
+
+    def get_report(self, report_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM analysis_reports WHERE id=?", (report_id,)
+            ).fetchone()
+        return _loads(row["data"], {}) if row else None
+
+    def list_reports(self, session_id: str, *, kind: str = "",
+                     reference_id: str = "") -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM analysis_reports WHERE session_id=? "
+                "AND (?='' OR kind=?) AND (?='' OR reference_id=?) "
+                "ORDER BY created_at DESC",
+                (session_id, str(kind or ""), str(kind or ""),
+                 str(reference_id or ""), str(reference_id or "")),
             ).fetchall()
         return [_loads(row["data"], {}) for row in rows]
 

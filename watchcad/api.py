@@ -54,6 +54,24 @@ Phase 1 evidence endpoints (backend only; no canonical spec mutation):
     POST /api/measurements/manual       manual measured/documented/unknown value
     POST /api/measurements/from-calibration  conservative image measurement
 
+Phase 2 reconstruction endpoints (reports are read-only until explicit commit):
+
+    GET  /api/reconstruction/reports    list comparison/proposal/refinement reports
+    GET  /api/reconstruction/report?id=...  one stored report
+    POST /api/reconstruction/compare    reference silhouette + measurement diagnostic
+    POST /api/reconstruction/proposal   review-only spec diff from measurements
+    POST /api/reconstruction/refine     bounded deterministic candidate refinement
+    POST /api/reconstruction/commit     explicit reviewed, revision-fenced commit
+
+Phase 3 engineering endpoints (report-only):
+
+    GET  /api/engineering/assembly      per-part assembly metadata
+    GET  /api/engineering/reports       stored engineering reports
+    GET  /api/engineering/kernel        honest STEP capability probe
+    POST /api/engineering/interference  AABB + sampled triangle interference report
+    POST /api/engineering/swept         sampled hand swept-volume report
+    POST /api/engineering/calibre       sourced calibre geometry envelope
+
 Version endpoints:
 
     GET  /api/agent/history              transcript, memory, versions, undo state
@@ -103,8 +121,12 @@ from .critic import critique
 from .llm import LLMConfig
 from .modules import MODULES, QUARTZ_MODULES
 from . import calibration as calibration_db
+from . import calibre_geometry
+from . import interference as interference_db
+from . import kernel as kernel_db
 from . import measurements as measurement_db
 from . import movements as movement_db
+from . import reconstruction as reconstruction_db
 from . import references as reference_db
 from .mesh import validate_meshes
 from .nlp import describe, ideas, parse, preset_prompt
@@ -794,6 +816,40 @@ class Handler(BaseHTTPRequestHandler):
         entry = self._preview_entry(query, body)
         return entry["spec"] if entry else None
 
+    def _reference_image(self, session, body: dict):
+        """Decode one reference raster from a body or a session-owned asset."""
+        raster = body.get("raster")
+        if isinstance(raster, dict):
+            return calibration_db.GrayImage(
+                raster.get("width"), raster.get("height"),
+                raster.get("values") or [])
+        if body.get("raster_data_url"):
+            return calibration_db.GrayImage.from_data_url(
+                str(body["raster_data_url"]))
+        reference_id = str(body.get("reference_id") or "")
+        reference = get_store().get_reference(reference_id) if reference_id else None
+        if reference is None or reference.get("session_id") != session.session_id:
+            raise ValueError("a reference with a decodable raster is required")
+        asset = get_store().get_reference_asset(
+            str(reference.get("asset_id") or ""), include_bytes=True)
+        if asset is None:
+            raise ValueError("reference asset not found")
+        return calibration_db.GrayImage.from_data_url(calibration_db.encode_data_url(
+            bytes(asset.get("content") or b""),
+            str(asset.get("mime_type") or "application/octet-stream")))
+
+    def _evidence_measurements(self, session, body: dict) -> list[dict]:
+        ids = body.get("measurement_ids")
+        if isinstance(ids, list) and ids:
+            items = []
+            for value in ids:
+                record = get_store().get_measurement(str(value))
+                if record is None or record.get("session_id") != session.session_id:
+                    raise ValueError(f"unknown measurement {value!r}")
+                items.append(record)
+            return items
+        return get_store().list_measurements(session.session_id)
+
     def _expected_revision(self, body: dict, query: dict | None = None):
         raw = body.get("expected_revision")
         if raw in (None, ""):
@@ -867,6 +923,52 @@ class Handler(BaseHTTPRequestHandler):
             payload = measurement_db.summary(items)
             payload["measurements"] = items
             self._json(200, payload)
+            return
+        if route == "/api/reconstruction/reports":
+            self._json(200, {
+                "reports": get_store().list_reports(
+                    session.session_id, kind=(
+                        (query.get("kind") or [""])[0] or "")),
+                "session_id": session.session_id,
+            })
+            return
+        if route == "/api/reconstruction/report":
+            report_id = (query.get("id") or [""])[0]
+            report = get_store().get_report(report_id)
+            if report is None or report.get("session_id") != session.session_id:
+                self._error(404, f"unknown report {report_id!r}")
+                return
+            self._json(200, {"report": report})
+            return
+        if route == "/api/engineering/reports":
+            self._json(200, {
+                "reports": get_store().list_reports(
+                    session.session_id, kind=(
+                        (query.get("kind") or [""])[0] or "")),
+                "session_id": session.session_id,
+            })
+            return
+        if route == "/api/engineering/kernel":
+            self._json(200, kernel_db.probe_step())
+            return
+        if route == "/api/engineering/assembly":
+            with studio.lock:
+                report = interference_db.assembly_report(
+                    studio.scene_for("high"), spec=studio.solved)
+                report["revision"] = studio.revision
+            self._json(200, report)
+            return
+        if route == "/api/engineering/calibre":
+            movement_id = (query.get("id") or [""])[0]
+            try:
+                with studio.lock:
+                    report = calibre_geometry.calibre_geometry(
+                        movement_id, spec=studio.solved)
+                    report["revision"] = studio.revision
+            except KeyError as exc:
+                self._error(404, str(exc))
+                return
+            self._json(200, report)
             return
         if route == "/api/settings":
             self._json(200, self._settings_payload(session.session_id))
@@ -1395,6 +1497,188 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"measurement": stored,
                              "spec_proposal": measurement.spec_proposal(),
                              "revision": studio.revision})
+            return
+
+        # -- Phase 2: read-only reconstruction reports ---------------------
+        if route == "/api/reconstruction/compare":
+            self._check_studio_revision(studio, body)
+            reference_id = str(body.get("reference_id") or "")
+            reference = get_store().get_reference(reference_id) if reference_id else None
+            if reference_id and (reference is None
+                                 or reference.get("session_id") != session.session_id):
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            reference = reference or {
+                "id": "", "view": str(body.get("view") or "front"),
+                "projection": str(body.get("projection") or "unknown"),
+            }
+            calibration = body.get("calibration")
+            if body.get("calibration_id"):
+                calibration = get_store().get_calibration(str(body["calibration_id"]))
+                if calibration is None or calibration.get("session_id") != session.session_id:
+                    self._error(404, "unknown calibration")
+                    return
+            try:
+                image = self._reference_image(session, body)
+                measurements = self._evidence_measurements(session, body)
+                with studio.lock:
+                    report = reconstruction_db.compare_reference(
+                        studio.solved, reference=reference, image=image,
+                        scene=studio.scene_for("high"), calibration=calibration,
+                        measurements=measurements,
+                        view=str(body.get("view") or ""),
+                        component=str(body.get("component") or ""),
+                        size=body.get("size", 96))
+                    report["revision"] = studio.revision
+            except (ValueError, TypeError, calibration_db.CalibrationError,
+                    reconstruction_db.ReconstructionError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_report(
+                session.session_id, "reference_comparison", report,
+                reference_id=str(reference.get("id") or ""),
+                checksum=str(report.get("checksum") or ""),
+                revision=report.get("revision", 0))
+            self._json(200, {"report": stored})
+            return
+
+        if route == "/api/reconstruction/proposal":
+            self._check_studio_revision(studio, body)
+            try:
+                measurements = self._evidence_measurements(session, body)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            with studio.lock:
+                report = reconstruction_db.build_proposal(
+                    studio.solved, measurements,
+                    label=str(body.get("label") or "measurement review proposal"))
+                report["revision"] = studio.revision
+            stored = get_store().create_report(
+                session.session_id, "spec_proposal", report,
+                checksum=str(report.get("baseline", {}).get("checksum") or ""),
+                revision=report.get("revision", 0))
+            self._json(200, {"proposal": stored, "report": stored})
+            return
+
+        if route == "/api/reconstruction/refine":
+            self._check_studio_revision(studio, body)
+            try:
+                measurements = self._evidence_measurements(session, body)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            with studio.lock:
+                report = reconstruction_db.refine(
+                    studio.solved, measurements,
+                    max_iterations=body.get("max_iterations", 4))
+                report["revision"] = studio.revision
+            stored = get_store().create_report(
+                session.session_id, "refinement", report,
+                checksum=str(report.get("baseline", {}).get("checksum") or ""),
+                revision=report.get("revision", 0))
+            self._json(200, {"refinement": stored, "report": stored})
+            return
+
+        if route == "/api/reconstruction/commit":
+            proposal_id = str(body.get("proposal_id") or body.get("report_id")
+                              or body.get("id") or "")
+            proposal = get_store().get_report(proposal_id) if proposal_id else None
+            if proposal is None or proposal.get("session_id") != session.session_id:
+                self._error(404, f"unknown proposal {proposal_id!r}")
+                return
+            if proposal.get("kind") not in ("spec_proposal", "refinement"):
+                self._error(400, "report is not a reconstruction proposal")
+                return
+            if not body.get("reviewed") or not body.get("approved"):
+                self._error(400, "explicit reviewed and approved flags are required")
+                return
+            with studio.lock:
+                current_checksum = str(studio.solved.get("derived.checksum") or "")
+                baseline_checksum = str(
+                    (proposal.get("baseline") or {}).get("checksum") or "")
+                if baseline_checksum != current_checksum:
+                    self._error(409, "design changed since the proposal was generated")
+                    return
+                candidate, applied, skipped = reconstruction_db.candidate_from_proposal(
+                    studio.solved, proposal)
+                if skipped or not applied:
+                    self._error(400, "proposal has no applicable reviewed operations: "
+                                + "; ".join(str(item.get("reason") or item.get("path"))
+                                            for item in skipped[:3]))
+                    return
+                result = studio.commit(
+                    candidate, expected_revision=self._expected_revision(body),
+                    component="reconstruction",
+                    label=str(body.get("label") or "Reviewed reconstruction"))
+            session.checkpoint("Reviewed reconstruction", "reconstruction")
+            self._json(200, studio.snapshot({
+                "commit": result, "proposal_id": proposal_id,
+                "applied": applied, "skipped": skipped}))
+            return
+
+        # -- Phase 3: engineering reports ----------------------------------
+        if route == "/api/engineering/interference":
+            self._check_studio_revision(studio, body)
+            try:
+                with studio.lock:
+                    report = interference_db.interference_report(
+                        studio.scene_for("high"),
+                        clearance_mm=body.get("clearance_mm", 0.05),
+                        max_triangles_per_part=body.get("max_triangles_per_part", 48),
+                        max_triangle_pair_tests=body.get("max_triangle_pair_tests", 4000),
+                        include_expected=bool(body.get("include_expected", False)),
+                        spec=studio.solved)
+                    report["revision"] = studio.revision
+            except (ValueError, TypeError, interference_db.InterferenceError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_report(
+                session.session_id, "interference", report,
+                checksum=str(report.get("checksum") or ""),
+                revision=report.get("revision", 0))
+            self._json(200, {"report": stored})
+            return
+
+        if route == "/api/engineering/swept":
+            self._check_studio_revision(studio, body)
+            angles = body.get("angles_deg")
+            if not isinstance(angles, list):
+                angles = list(interference_db.DEFAULT_SWEPT_ANGLES)
+            try:
+                with studio.lock:
+                    report = interference_db.swept_volume_report(
+                        studio.scene_for("high"), angles_deg=angles,
+                        clearance_mm=body.get("clearance_mm", 0.05),
+                        max_triangles_per_part=body.get("max_triangles_per_part", 72),
+                        max_triangle_pair_tests=body.get("max_triangle_pair_tests", 12000),
+                        spec=studio.solved)
+                    report["revision"] = studio.revision
+            except (ValueError, TypeError, interference_db.InterferenceError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_report(
+                session.session_id, "swept_volume", report,
+                checksum=str(report.get("checksum") or ""),
+                revision=report.get("revision", 0))
+            self._json(200, {"report": stored})
+            return
+
+        if route == "/api/engineering/calibre":
+            movement_id = str(body.get("id") or "")
+            try:
+                with studio.lock:
+                    report = calibre_geometry.calibre_geometry(
+                        movement_id, spec=studio.solved)
+                    report["revision"] = studio.revision
+            except KeyError as exc:
+                self._error(404, str(exc))
+                return
+            stored = get_store().create_report(
+                session.session_id, "calibre_geometry", report,
+                checksum=str(report.get("checksum") or ""),
+                revision=report.get("revision", 0))
+            self._json(200, {"report": stored})
             return
 
         if route == "/api/movements/propose":
