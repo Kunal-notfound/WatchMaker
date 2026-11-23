@@ -39,6 +39,21 @@ Conversation endpoints:
     GET  /api/settings                   non-secret model/research settings
     POST /api/settings                   update non-secret settings
 
+Phase 1 evidence endpoints (backend only; no canonical spec mutation):
+
+    GET  /api/references                 list references for the session
+    GET  /api/references/detail?id=...   reference, calibrations, measurements
+    GET  /api/references/asset?id=...    raw stored reference asset bytes
+    GET  /api/calibrations              list calibrations
+    GET  /api/measurements              list measurements and evidence summary
+    POST /api/references                create reference and optional data: asset
+    POST /api/references/update|delete  edit or remove reference metadata
+    POST /api/calibrations/scale        known length / pixel span calibration
+    POST /api/calibrations/homography   four-point planar calibration
+    POST /api/references/analyse        edge/contour/feature extraction report
+    POST /api/measurements/manual       manual measured/documented/unknown value
+    POST /api/measurements/from-calibration  conservative image measurement
+
 Version endpoints:
 
     GET  /api/agent/history              transcript, memory, versions, undo state
@@ -87,7 +102,10 @@ from .components import COMPONENTS, UnknownComponent, component_context
 from .critic import critique
 from .llm import LLMConfig
 from .modules import MODULES, QUARTZ_MODULES
+from . import calibration as calibration_db
+from . import measurements as measurement_db
 from . import movements as movement_db
+from . import references as reference_db
 from .mesh import validate_meshes
 from .nlp import describe, ideas, parse, preset_prompt
 from .parts import build_scene
@@ -797,6 +815,59 @@ class Handler(BaseHTTPRequestHandler):
         if route.startswith("/api/conversations/"):
             self._conversation_get(route)
             return
+        if route == "/api/references":
+            component = str((query.get("component") or [""])[0] or "")
+            view = str((query.get("view") or [""])[0] or "")
+            self._json(200, {
+                "references": get_store().list_references(
+                    session.session_id, component=component, view=view),
+                "views": list(reference_db.VIEW_CHOICES),
+                "projections": list(reference_db.PROJECTION_CHOICES),
+                "kinds": list(reference_db.KIND_CHOICES),
+                "session_id": session.session_id,
+            })
+            return
+        if route == "/api/references/detail":
+            reference_id = str((query.get("id") or [""])[0] or "")
+            record = get_store().get_reference(reference_id)
+            if record is None or record.get("session_id") != session.session_id:
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            payload = dict(record)
+            payload["calibrations"] = get_store().list_calibrations(
+                session.session_id, reference_id=reference_id)
+            payload["measurements"] = get_store().list_measurements(
+                session.session_id, reference_id=reference_id)
+            self._json(200, payload)
+            return
+        if route == "/api/references/asset":
+            reference_id = str((query.get("id") or [""])[0] or "")
+            record = get_store().get_reference(reference_id)
+            if record is None or record.get("session_id") != session.session_id:
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            asset_id = str(record.get("asset_id") or "")
+            asset = get_store().get_reference_asset(asset_id, include_bytes=True)
+            if asset is None or asset.get("session_id") != session.session_id:
+                self._error(404, "reference asset not found")
+                return
+            self._send(200, bytes(asset.get("content") or b""),
+                       asset.get("mime_type") or "application/octet-stream")
+            return
+        if route == "/api/calibrations":
+            reference_id = str((query.get("reference_id") or [""])[0] or "")
+            self._json(200, {"calibrations": get_store().list_calibrations(
+                session.session_id, reference_id=reference_id)})
+            return
+        if route == "/api/measurements":
+            reference_id = str((query.get("reference_id") or [""])[0] or "")
+            target = str((query.get("target") or [""])[0] or "")
+            items = get_store().list_measurements(
+                session.session_id, reference_id=reference_id, target=target)
+            payload = measurement_db.summary(items)
+            payload["measurements"] = items
+            self._json(200, payload)
+            return
         if route == "/api/settings":
             self._json(200, self._settings_payload(session.session_id))
             return
@@ -1091,6 +1162,241 @@ class Handler(BaseHTTPRequestHandler):
             result = provider_vault.probe(body, session.session_id)
             self._json(200, result)
             return
+
+        # -- Phase 1: backend-only reference/measurement APIs --------------
+        if route == "/api/references":
+            asset_id = str(body.get("asset_id") or "")
+            if body.get("asset"):
+                blob, mime = calibration_db.decode_data_url(str(body["asset"]))
+                errors = reference_db.validate_asset(
+                    str(body.get("filename") or "reference"), mime, blob)
+                if errors:
+                    self._error(400, "; ".join(errors))
+                    return
+                asset = get_store().add_reference_asset(
+                    session.session_id, str(body.get("filename") or "reference"),
+                    mime, blob)
+                asset_id = asset["id"]
+            elif asset_id:
+                asset = get_store().get_reference_asset(asset_id)
+                if asset is None or asset.get("session_id") != session.session_id:
+                    self._error(404, "unknown reference asset")
+                    return
+            fields = {key: body.get(key) for key in (
+                "title", "view", "projection", "kind", "source", "source_url",
+                "captured_at", "retrieved_at", "capture_conditions", "resolution",
+                "known_dimensions", "components", "confidence", "notes",
+            ) if body.get(key) is not None}
+            try:
+                reference = reference_db.create_reference(
+                    session.session_id, asset_id=asset_id, **fields)
+            except (reference_db.ReferenceError, ValueError, TypeError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_reference(reference.to_dict())
+            self._json(200, {"reference": stored})
+            return
+
+        if route == "/api/references/update":
+            reference_id = str(body.get("id") or "")
+            current = get_store().get_reference(reference_id)
+            if current is None or current.get("session_id") != session.session_id:
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            patch = body.get("patch") if isinstance(body.get("patch"), dict) else body
+            patch.pop("id", None)
+            try:
+                updated = reference_db.update_reference(current, patch)
+            except (reference_db.ReferenceError, ValueError, TypeError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().update_reference(reference_id, updated.to_dict())
+            self._json(200, {"reference": stored})
+            return
+
+        if route == "/api/references/delete":
+            reference_id = str(body.get("id") or "")
+            current = get_store().get_reference(reference_id)
+            if current is None or current.get("session_id") != session.session_id:
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            get_store().delete_reference(reference_id)
+            self._json(200, {"deleted": True, "id": reference_id})
+            return
+
+        if route == "/api/calibrations/scale":
+            reference_id = str(body.get("reference_id") or "")
+            reference = get_store().get_reference(reference_id) if reference_id else None
+            if reference_id and (reference is None
+                                 or reference.get("session_id") != session.session_id):
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            projection = str(body.get("projection") or
+                             (reference or {}).get("projection") or "unknown")
+            view = str(body.get("view") or (reference or {}).get("view") or "other")
+            try:
+                calibration = calibration_db.calibrate_scale(
+                    body.get("known_length_mm"), body.get("pixel_length"),
+                    known_uncertainty_mm=body.get("known_uncertainty_mm", 0.0),
+                    pixel_uncertainty_px=body.get("pixel_uncertainty_px", 0.5),
+                    reference_id=reference_id, projection=projection, view=view,
+                    method=str(body.get("method") or
+                               "known dimension over pixel span"),
+                    notes=str(body.get("notes") or ""))
+            except (calibration_db.CalibrationError, ValueError, TypeError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_calibration(
+                session.session_id, calibration.to_dict())
+            if reference is not None:
+                updated = reference_db.link_calibration(reference, stored["id"])
+                get_store().update_reference(reference_id, updated.to_dict())
+            self._json(200, {"calibration": stored})
+            return
+
+        if route == "/api/calibrations/homography":
+            reference_id = str(body.get("reference_id") or "")
+            reference = get_store().get_reference(reference_id) if reference_id else None
+            if reference_id and (reference is None
+                                 or reference.get("session_id") != session.session_id):
+                self._error(404, f"unknown reference {reference_id!r}")
+                return
+            try:
+                homography = calibration_db.fit_homography(
+                    body.get("plane_points") or [],
+                    body.get("image_points") or [],
+                    reference_id=reference_id,
+                    confidence=float(body.get("confidence") or 0.0))
+            except (calibration_db.CalibrationError, ValueError, TypeError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_calibration(
+                session.session_id, homography.to_dict())
+            if reference is not None:
+                updated = reference_db.link_calibration(reference, stored["id"])
+                get_store().update_reference(reference_id, updated.to_dict())
+            self._json(200, {
+                "calibration": stored,
+                "orientation_hint": calibration_db.orientation_from_homography(
+                    homography),
+            })
+            return
+
+        if route == "/api/references/analyse":
+            image = None
+            raster = body.get("raster")
+            if isinstance(raster, dict):
+                try:
+                    image = calibration_db.GrayImage(
+                        raster.get("width"), raster.get("height"),
+                        raster.get("values") or [])
+                except (calibration_db.CalibrationError, ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+            elif body.get("raster_data_url"):
+                try:
+                    image = calibration_db.GrayImage.from_data_url(
+                        str(body["raster_data_url"]))
+                except (calibration_db.CalibrationError, ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+            else:
+                reference_id = str(body.get("reference_id") or "")
+                reference = get_store().get_reference(reference_id) if reference_id else None
+                if reference is None or reference.get("session_id") != session.session_id:
+                    self._error(404, "reference with a decodable raster is required")
+                    return
+                asset = get_store().get_reference_asset(
+                    str(reference.get("asset_id") or ""), include_bytes=True)
+                if asset is None:
+                    self._error(404, "reference asset not found")
+                    return
+                data_url = calibration_db.encode_data_url(
+                    bytes(asset.get("content") or b""),
+                    str(asset.get("mime_type") or "application/octet-stream"))
+                try:
+                    image = calibration_db.GrayImage.from_data_url(data_url)
+                except (calibration_db.CalibrationError, ValueError, TypeError) as exc:
+                    self._error(400, str(exc))
+                    return
+            calibration = body.get("calibration")
+            if body.get("calibration_id"):
+                calibration = get_store().get_calibration(
+                    str(body["calibration_id"]))
+                if calibration is None or calibration.get("session_id") != session.session_id:
+                    self._error(404, "unknown calibration")
+                    return
+            report = calibration_db.analyse_image(image, calibration=calibration)
+            self._json(200, {"analysis": report,
+                             "revision": studio.revision,
+                             "checksum": studio.solved.get("derived.checksum")})
+            return
+
+        if route == "/api/measurements/manual":
+            try:
+                measurement = measurement_db.make_measurement(
+                    str(body.get("target") or ""), body.get("value"),
+                    status=str(body.get("status") or measurement_db.STATUS_UNKNOWN),
+                    method=str(body.get("method") or "manual entry"),
+                    reference_id=str(body.get("reference_id") or ""),
+                    calibration_id=str(body.get("calibration_id") or ""),
+                    component=str(body.get("component") or ""),
+                    confidence=body.get("confidence", 0.0),
+                    uncertainty=body.get("uncertainty"),
+                    provenance=body.get("provenance"),
+                    note=str(body.get("note") or ""),
+                    measurement_id=body.get("id"))
+            except (measurement_db.MeasurementError, ValueError, TypeError) as exc:
+                self._error(400, str(exc))
+                return
+            reference_id = measurement.reference_id
+            if reference_id:
+                reference = get_store().get_reference(reference_id)
+                if reference is None or reference.get("session_id") != session.session_id:
+                    self._error(404, f"unknown reference {reference_id!r}")
+                    return
+            stored = get_store().create_measurement(
+                session.session_id, measurement.to_dict())
+            if reference_id:
+                updated = reference_db.link_measurement(reference, stored["id"])
+                get_store().update_reference(reference_id, updated.to_dict())
+            self._json(200, {"measurement": stored,
+                             "spec_proposal": measurement.spec_proposal(),
+                             "revision": studio.revision})
+            return
+
+        if route == "/api/measurements/from-calibration":
+            calibration_id = str(body.get("calibration_id") or "")
+            calibration = get_store().get_calibration(calibration_id)
+            if calibration is None or calibration.get("session_id") != session.session_id:
+                self._error(404, f"unknown calibration {calibration_id!r}")
+                return
+            try:
+                measurement = measurement_db.from_calibration(
+                    body.get("pixel_distance"), calibration,
+                    str(body.get("target") or ""),
+                    pixel_uncertainty_px=body.get("pixel_uncertainty_px", 0.5),
+                    method=str(body.get("method") or "calibrated image distance"),
+                    reference_id=str(calibration.get("reference_id") or ""),
+                    component=str(body.get("component") or ""),
+                    note=str(body.get("note") or ""))
+            except (measurement_db.MeasurementError, ValueError, TypeError) as exc:
+                self._error(400, str(exc))
+                return
+            stored = get_store().create_measurement(
+                session.session_id, measurement.to_dict())
+            reference_id = str(calibration.get("reference_id") or "")
+            if reference_id:
+                reference = get_store().get_reference(reference_id)
+                if reference is not None \
+                        and reference.get("session_id") == session.session_id:
+                    updated = reference_db.link_measurement(reference, stored["id"])
+                    get_store().update_reference(reference_id, updated.to_dict())
+            self._json(200, {"measurement": stored,
+                             "spec_proposal": measurement.spec_proposal(),
+                             "revision": studio.revision})
+            return
+
         if route == "/api/movements/propose":
             movement_id = str(body.get("id") or "")
             record = movement_db.get_record(movement_id)

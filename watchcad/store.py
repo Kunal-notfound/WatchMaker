@@ -14,6 +14,7 @@ from the threaded HTTP server: one connection guarded by a re-entrant lock.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import sqlite3
@@ -152,6 +153,58 @@ class ConversationStore:
                     FOREIGN KEY(conversation_id) REFERENCES conversations(id)
                         ON DELETE CASCADE
                 );
+                -- Additive Phase 1 evidence tables.  These records are never
+                -- used as canonical geometry; they hold reference metadata,
+                -- raw asset bytes, calibrations and provenance-aware
+                -- measurements for a design session.
+                CREATE TABLE IF NOT EXISTS reference_assets (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    content BLOB NOT NULL,
+                    sha256 TEXT NOT NULL DEFAULT '',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS reference_assets_session
+                    ON reference_assets(session_id, created_at);
+                CREATE TABLE IF NOT EXISTS reference_records (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    asset_id TEXT NOT NULL DEFAULT '',
+                    view TEXT NOT NULL DEFAULT 'other',
+                    projection TEXT NOT NULL DEFAULT 'unknown',
+                    kind TEXT NOT NULL DEFAULT 'image',
+                    data TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS reference_records_session
+                    ON reference_records(session_id, updated_at);
+                CREATE TABLE IF NOT EXISTS calibrations (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    reference_id TEXT NOT NULL DEFAULT '',
+                    type TEXT NOT NULL DEFAULT 'scale',
+                    data TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS calibrations_reference
+                    ON calibrations(reference_id, created_at);
+                CREATE TABLE IF NOT EXISTS measurements (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    reference_id TEXT NOT NULL DEFAULT '',
+                    target TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'unknown',
+                    data TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS measurements_reference
+                    ON measurements(reference_id, created_at);
+                CREATE INDEX IF NOT EXISTS measurements_target
+                    ON measurements(session_id, target);
                 """
             )
             columns = {row[1] for row in
@@ -439,6 +492,197 @@ class ConversationStore:
                 (conversation_id, max(1, min(200, int(limit or 40)))),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # -- Phase 1 evidence: assets -----------------------------------------
+    def add_reference_asset(self, session_id: str, filename: str,
+                            mime_type: str, content: bytes) -> dict:
+        asset_id = new_id("asset")
+        blob = bytes(content or b"")
+        stamp = _now()
+        digest = hashlib.sha256(blob).hexdigest()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO reference_assets "
+                "(id,session_id,filename,mime_type,content,sha256,size_bytes,created_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (asset_id, session_id, str(filename), str(mime_type), blob,
+                 digest, len(blob), stamp),
+            )
+        return {
+            "id": asset_id, "session_id": session_id, "filename": str(filename),
+            "mime_type": str(mime_type), "sha256": digest,
+            "size_bytes": len(blob), "created_at": stamp,
+        }
+
+    def get_reference_asset(self, asset_id: str, *,
+                            include_bytes: bool = False) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reference_assets WHERE id=?", (asset_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        if include_bytes:
+            item["content"] = bytes(row["content"])
+        else:
+            item.pop("content", None)
+        return item
+
+    def list_reference_assets(self, session_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id,session_id,filename,mime_type,sha256,size_bytes,created_at "
+                "FROM reference_assets WHERE session_id=? ORDER BY created_at DESC",
+                (session_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # -- Phase 1 evidence: references -------------------------------------
+    def create_reference(self, record: dict) -> dict:
+        item = dict(record or {})
+        reference_id = str(item.get("id") or new_id("ref"))
+        stamp = _now()
+        item["id"] = reference_id
+        item["created_at"] = item.get("created_at") or stamp
+        item["updated_at"] = item.get("updated_at") or stamp
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO reference_records "
+                "(id,session_id,asset_id,view,projection,kind,data,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (reference_id, str(item.get("session_id") or ""),
+                 str(item.get("asset_id") or ""), str(item.get("view") or "other"),
+                 str(item.get("projection") or "unknown"),
+                 str(item.get("kind") or "image"), _json(item),
+                 float(item["created_at"]), float(item["updated_at"])),
+            )
+        return self.get_reference(reference_id) or item
+
+    def update_reference(self, reference_id: str, patch: dict) -> dict | None:
+        current = self.get_reference(reference_id)
+        if current is None:
+            return None
+        item = dict(current)
+        item.update(dict(patch or {}))
+        item["id"] = reference_id
+        item["session_id"] = current["session_id"]
+        item["created_at"] = current.get("created_at")
+        item["updated_at"] = _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE reference_records SET asset_id=?, view=?, projection=?, "
+                "kind=?, data=?, updated_at=? WHERE id=?",
+                (str(item.get("asset_id") or ""), str(item.get("view") or "other"),
+                 str(item.get("projection") or "unknown"),
+                 str(item.get("kind") or "image"), _json(item),
+                 float(item["updated_at"]), reference_id),
+            )
+        return self.get_reference(reference_id)
+
+    def get_reference(self, reference_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM reference_records WHERE id=?", (reference_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        data = _loads(row["data"], {})
+        if not data.get("id"):
+            data["id"] = reference_id
+        return data
+
+    def list_references(self, session_id: str, *, component: str = "",
+                        view: str = "") -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM reference_records WHERE session_id=? "
+                "AND (?='' OR view=?) ORDER BY updated_at DESC, created_at DESC",
+                (session_id, str(view or ""), str(view or "")),
+            ).fetchall()
+        items = [_loads(row["data"], {}) for row in rows]
+        if component:
+            items = [item for item in items
+                     if component in (item.get("components") or [])]
+        return items
+
+    def delete_reference(self, reference_id: str) -> bool:
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM reference_records WHERE id=?", (reference_id,))
+            return bool(cur.rowcount)
+
+    # -- Phase 1 evidence: calibrations -----------------------------------
+    def create_calibration(self, session_id: str, record: dict) -> dict:
+        item = dict(record or {})
+        calibration_id = str(item.get("id") or new_id("cal"))
+        item["id"] = calibration_id
+        item["session_id"] = session_id
+        item["created_at"] = item.get("created_at") or _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO calibrations "
+                "(id,session_id,reference_id,type,data,created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (calibration_id, session_id,
+                 str(item.get("reference_id") or ""),
+                 str(item.get("type") or "scale"), _json(item),
+                 float(item["created_at"])),
+            )
+        return self.get_calibration(calibration_id) or item
+
+    def get_calibration(self, calibration_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM calibrations WHERE id=?", (calibration_id,)
+            ).fetchone()
+        return _loads(row["data"], {}) if row else None
+
+    def list_calibrations(self, session_id: str, *, reference_id: str = "") -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM calibrations WHERE session_id=? "
+                "AND (?='' OR reference_id=?) ORDER BY created_at DESC",
+                (session_id, str(reference_id or ""), str(reference_id or "")),
+            ).fetchall()
+        return [_loads(row["data"], {}) for row in rows]
+
+    # -- Phase 1 evidence: measurements -----------------------------------
+    def create_measurement(self, session_id: str, record: dict) -> dict:
+        item = dict(record or {})
+        measurement_id = str(item.get("id") or new_id("meas"))
+        item["id"] = measurement_id
+        item["session_id"] = session_id
+        item["created_at"] = item.get("created_at") or _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO measurements "
+                "(id,session_id,reference_id,target,status,data,created_at) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (measurement_id, session_id,
+                 str(item.get("reference_id") or ""), str(item.get("target") or ""),
+                 str(item.get("status") or "unknown"), _json(item),
+                 float(item["created_at"])),
+            )
+        return self.get_measurement(measurement_id) or item
+
+    def get_measurement(self, measurement_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM measurements WHERE id=?", (measurement_id,)
+            ).fetchone()
+        return _loads(row["data"], {}) if row else None
+
+    def list_measurements(self, session_id: str, *, reference_id: str = "",
+                          target: str = "") -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM measurements WHERE session_id=? "
+                "AND (?='' OR reference_id=?) AND (?='' OR target=?) "
+                "ORDER BY created_at DESC",
+                (session_id, str(reference_id or ""), str(reference_id or ""),
+                 str(target or ""), str(target or "")),
+            ).fetchall()
+        return [_loads(row["data"], {}) for row in rows]
 
 
 def visible_transcript(store: ConversationStore, conversation_id: str) -> list[dict]:

@@ -9,6 +9,16 @@ working tree. The scorecard rows for the affected areas are updated to âœ… or â—
 where an important limitation remains. The original gap analysis below is kept
 for context; sections marked **Delivered** describe what is now present.
 
+**Measurement foundation added (Phase 1 of the reverse-engineering roadmap):**
+`references.py`, `measurements.py`, `calibration.py`, additive SQLite evidence
+tables in `store.py`, and backend-only APIs in `api.py` now provide typed
+references, pixel-to-mm and homography calibration, deterministic feature
+extraction, provenance/confidence/uncertainty records, and explicit unknown
+states. This is evidence management only: it does not yet reconstruct geometry,
+compare references to models, or mutate the canonical `Spec`. See
+`docs/PHASE1_MEASUREMENT_FOUNDATION.md` for the architecture, API, limitations,
+tests and reproducible example.
+
 **Delivered in this working tree**
 
 | Phase | What is now end-to-end |
