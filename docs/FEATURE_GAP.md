@@ -1,8 +1,9 @@
 # WatchMaker 2.0 — feature-gap report
 
 **Snapshot:** `4f53861` (local `main`, three commits ahead of `origin/main`;
-nothing pushed), plus **Increment A and Phases 1–4** in the working tree
-(uncommitted). 222 Python tests and the Node UI smoke suite pass on this tree.
+nothing pushed), plus **Increment A, Phases 1–4 and the frontend redesign** in
+the working tree (uncommitted). 232 Python tests, the Node UI smoke suite and
+the real-browser integration suite pass on this tree.
 
 **Implementation log:** Increments A and Phases 1–4 are implemented in the
 working tree. The scorecard rows for the affected areas are updated to ✅ or ◐
@@ -28,6 +29,46 @@ canonical spec change occurs until an explicit, revision-fenced commit through
 the existing `solve -> build_scene -> verify -> Studio.commit` pipeline, and no
 `web/` file was changed. See `docs/PHASE2_RECONSTRUCTION.md` and
 `docs/PHASE3_ENGINEERING.md` for details, limitations and reproducible examples.
+
+**Frontend redesign delivered (working tree, uncommitted):** `web/index.html`,
+`web/style.css`, `web/app.js` and `web/viewer3d.js` were rebuilt around four
+workspaces — Design Studio, Engineering Studio, Optimisation Lab and My Designs
+— with Settings kept separate and the navigation rail collapsible. The shell
+uses a compact dark industrial-luxury design system (near-black surfaces, one
+champagne accent, Inter plus monospace labels, tabular numerals, square
+corners) with no gradients, glassmorphism or nested cards. Every existing DOM id
+and the `window.WatchCAD` / `window.WatchCAD3D` contracts are preserved, so the
+fake-DOM smoke harness and the real Firefox suite still pass. Business logic
+stays in the backend; the frontend only calls existing endpoints.
+
+- **Starters:** three validated parametric starters (`watchcad/starters.py`,
+  `POST /api/starters`, `/api/reset {starter}`): *Aurelian 42* integrated luxury
+  sports (default, seeded on first launch), *Meridian Geometric* and *Abyss 42*
+  professional diver. The default design looks like a finished timepiece, not a
+  placeholder.
+- **Design Studio:** viewport-dominant layout with a contextual inspector,
+  orbit/zoom/pan, orthographic/perspective toggle, six named views, wireframe,
+  screenshot, select/isolate/hide and explode; the AI assistant is a separate
+  drawer rather than a permanent panel.
+- **Engineering Studio:** three-column hierarchy / viewport / properties layout
+  with six tabs (dimensions, validation, materials, assembly, provenance,
+  references) backed by the existing solver, verifier, interference and
+  reconstruction APIs.
+- **Engineering > Refs workbench:** upload a reference, edit metadata, calibrate
+  scale, enter a manual measurement with uncertainty/confidence/provenance,
+  compare the model and read the advisory report. Eligibility and comparison
+  results come from `/api/measurements` and `/api/reconstruction/compare`; the
+  UI does not re-implement those rules.
+- **Optimisation Lab:** objective and constraints, one Pareto scatter,
+  candidate comparison against the baseline, 3D preview and explicit
+  apply/rollback.
+- **My Designs:** real persisted designs and live sessions with spec-derived SVG
+  thumbnails, version/validation metadata and create/duplicate/rename/delete/
+  open/export; the server's factory `default` session is hidden unless it is the
+  one currently open.
+
+The redesign is frontend-only plus the additive starter/library endpoints; it
+does not rewrite the solver, geometry or agent pipeline.
 
 **Delivered in this working tree**
 
@@ -91,7 +132,7 @@ behaviour. Nothing was inferred from the product brief alone.
 | Provider usage / cost | ◐ | Token usage is reported when the provider returns it; no price table, aggregation or persistence |
 | Mesh LOD / simplification | ◐ | Low/medium/high geometry presets, capped texture sizes with reuse and per-quality scene cache; no distance-based decimation |
 | Session / project isolation | ✅ | Per-session studio, conversation-scoped design sessions, session-scoped BYOK keys |
-| Cross-layer regression tests | ◐ | 222 Python tests plus UI smoke covering spec→scene→GLB→API→UI; Phase 2/3 add report-only reconstruction and interference coverage; no solid-CAD equivalence assertion |
+| Cross-layer regression tests | ◐ | 232 Python tests plus UI smoke and real-browser suites covering spec→scene→GLB→API→UI and the redesigned workspaces; Phase 2/3 add report-only reconstruction and interference coverage; no solid-CAD equivalence assertion |
 
 ---
 
@@ -407,7 +448,8 @@ behaviour. Nothing was inferred from the product brief alone.
   repair iterations, streaming timeline events.
 - Token usage is captured from provider responses and surfaced in run results.
 - Spec, solver, geometry, movements, exports, API, optimisation and agent paths
-  have **222 Python tests**; the UI has a headless smoke suite.
+  have **232 Python tests**; the UI has a headless smoke suite and a real-browser
+  integration suite.
 - **Delivered — quality tiers.** Low/medium/high geometry presets, per-quality
   scene cache, capped/reused procedural textures and on-demand rendering. These
   are performance hints, not engineering-accuracy settings.
@@ -638,6 +680,18 @@ contract are not.
   material certification remain out of scope unless separately validated.
 - The server is a local, unauthenticated studio; session isolation is not
   multi-user security. BYOK keys stay in process memory and never enter logs.
+- The redesigned frontend is presentation and workflow only. It adds no solid
+  modelling, section planes, on-model distance measurement or measurement
+  overlay; those remain absent per the scorecard.
+- The three starters are parametric approximations. The backend case generator
+  is round-case only, so the geometric and integrated starters approximate an
+  octagonal case and integrated end-links instead of producing true faceted
+  solids or a single-piece bracelet.
+- Reference comparison stays advisory unless the reference is an orthographic,
+  calibrated image; raster comparison needs an optional image decoder and is a
+  diagnostic, not an engineering measurement.
+- Gallery thumbnails are 2D SVG previews derived from the spec, not rendered
+  captures of the GLB; the 3D viewport is the authoritative view.
 
 ---
 

@@ -590,8 +590,8 @@ const waitFor = async (fn, label, timeout = 15000) => {
   check(t.STATE.spec.data.dial.color === startColor, "suggest mode does not write the design");
   check((t.AGENT.changes || []).some((change) => change.path === "dial.color"),
     "suggest exposes the validated diff");
-  check(el("agentTimeline").innerHTML.includes("tl-kind"), "timeline rendered tool events");
-  check(el("agentDiff").innerHTML.includes("dial.color"), "diff view names the changed field");
+  check(el("agentTimeline").innerHTML === "", "execution timeline is not rendered in the chats panel");
+  check(el("agentDiff").innerHTML === "", "spec diff is not rendered in the chats panel");
   check(el("agentStatus").innerHTML.includes("suggested"), "status strip reports the run");
 
   el("autonomy").value = "approval";
@@ -607,7 +607,7 @@ const waitFor = async (fn, label, timeout = 15000) => {
   await t.runPrompt("show me alternatives");
   check(t.AGENT.result?.intent === "variations", "variation intent detected");
   check((t.AGENT.variants || []).length > 0, "variants rendered");
-  check(el("agentVariants").innerHTML.includes("data-variant"), "variant cards have an apply control");
+  check(el("agentVariants").innerHTML === "", "design alternatives are not rendered in the chats panel");
 
   el("agentHistory").hidden = true;
   await t.toggleAgentHistory();

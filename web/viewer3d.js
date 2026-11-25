@@ -44,7 +44,13 @@ const S = {
   renderer: null,
   scene: null,
   camera: null,
+  perspective: null,
   controls: null,
+  projection: "perspective",
+  fov: 32,
+  aspect: 1,
+  orthoHalfHeight: 30,
+  wireframe: false,
   root: null,
   env: null,
   loader: new GLTFLoader(),
@@ -210,6 +216,8 @@ function init() {
   S.renderer = renderer;
   S.scene = scene;
   S.camera = camera;
+  S.perspective = camera;
+  S.fov = camera.fov;
   S.controls = controls;
   S.keyLight = key;
   S.env = env;
@@ -231,6 +239,11 @@ function init() {
     setView: (name) => placeCamera(name, true),
     setExplode: (value) => setExplode(value),
     setVisibility: (state) => setVisibility(state),
+    setProjection: (mode) => setProjection(mode),
+    getProjection: () => S.projection,
+    setWireframe: (on) => setWireframe(on),
+    getWireframe: () => S.wireframe,
+    screenshot: (filename) => screenshot(filename),
     visibilityState: () => visibilityState(),
     selectPart: (name) => selectByName(name),
     clearSelection: () => selectByName(null),
@@ -350,9 +363,91 @@ function resize() {
   const width = Math.max(1, parent?.clientWidth || canvas.clientWidth || 800);
   const height = Math.max(1, parent?.clientHeight || canvas.clientHeight || 600);
   S.renderer.setSize(width, height, false);
-  S.camera.aspect = width / height;
-  S.camera.updateProjectionMatrix();
+  S.aspect = width / height;
+  const camera = S.camera;
+  if (camera?.isOrthographicCamera) {
+    applyOrthoFrustum(camera);
+  } else if (camera) {
+    camera.aspect = S.aspect;
+  }
+  camera?.updateProjectionMatrix?.();
   requestRender(true);
+}
+
+function applyOrthoFrustum(camera = S.camera) {
+  if (!camera?.isOrthographicCamera) return;
+  const halfH = Math.max(1, S.orthoHalfHeight || 30);
+  camera.left = -halfH * S.aspect;
+  camera.right = halfH * S.aspect;
+  camera.top = halfH;
+  camera.bottom = -halfH;
+}
+
+function setProjection(mode) {
+  if (!S.renderer || !S.perspective) return false;
+  const next = mode === "orthographic" ? "orthographic" : "perspective";
+  if (S.projection === next) return true;
+  const current = S.camera;
+  const target = S.controls.target.clone();
+  const position = current.position.clone();
+  const distance = Math.max(1, position.distanceTo(target));
+  const fov = S.fov || 32;
+  let camera;
+  if (next === "orthographic") {
+    // Match the perspective framing at the current distance so switching does
+    // not jump the picture.
+    S.orthoHalfHeight = Math.tan((fov * Math.PI / 180) / 2) * distance;
+    camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 4000);
+    applyOrthoFrustum(camera);
+  } else {
+    camera = S.perspective;
+    camera.fov = fov;
+  }
+  camera.position.copy(position);
+  camera.up.copy(current.up);
+  camera.quaternion.copy(current.quaternion);
+  camera.lookAt(target);
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+  S.camera = camera;
+  S.controls.object = camera;
+  S.controls.update();
+  S.projection = next;
+  resize();
+  requestRender(true);
+  return true;
+}
+
+function setWireframe(on) {
+  S.wireframe = Boolean(on);
+  if (S.root) {
+    S.root.traverse((object) => {
+      if (!object?.isMesh || !object.material) return;
+      const materials = Array.isArray(object.material) ? object.material : [object.material];
+      for (const material of materials) {
+        if (material && "wireframe" in material) material.wireframe = S.wireframe;
+      }
+    });
+  }
+  requestRender(true);
+}
+
+function screenshot(filename) {
+  if (!S.renderer || !S.camera || !S.scene) return false;
+  try {
+    S.renderer.render(S.scene, S.camera);
+    const url = S.renderer.domElement.toDataURL("image/png");
+    if (!url || url === "data:,") return false;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = String(filename || "watchmaker.png");
+    link.rel = "noopener";
+    link.click();
+    return true;
+  } catch (error) {
+    emit("watchcad:viewer-error", { message: `screenshot failed: ${error?.message || error}` });
+    return false;
+  }
 }
 
 /* Rendering is on demand: a frame is requested only while the camera is
@@ -398,8 +493,14 @@ function placeCamera(name, apply) {
   if (!apply || !S.camera) return;
   if (key === "reset") {
     const direction = S.camera.position.clone().sub(S.controls.target).normalize();
+    const distance = fitDistance() * 1.02;
     S.controls.target.copy(S.center);
-    S.camera.position.copy(S.center).add(direction.multiplyScalar(fitDistance() * 1.02));
+    S.camera.position.copy(S.center).add(direction.multiplyScalar(distance));
+    if (S.camera.isOrthographicCamera) {
+      S.orthoHalfHeight = Math.tan((S.fov * Math.PI / 180) / 2) * distance;
+      applyOrthoFrustum();
+      S.camera.updateProjectionMatrix();
+    }
     S.controls.update();
     requestRender(true);
     return;
@@ -407,7 +508,12 @@ function placeCamera(name, apply) {
   let az = -0.62;
   let el = 0.82;
   let dist = fitDistance() * 1.02;
-  if (key === "dial") { az = 0; el = Math.PI / 2 - 0.001; }
+  if (key === "dial" || key === "front") { az = 0; el = Math.PI / 2 - 0.001; }
+  else if (key === "rear") { az = 0; el = -Math.PI / 2 + 0.001; }
+  else if (key === "right") { az = Math.PI / 2; el = 0.001; }
+  else if (key === "left") { az = -Math.PI / 2; el = 0.001; }
+  else if (key === "top") { az = Math.PI; el = 0.001; }
+  else if (key === "bottom") { az = 0; el = 0.001; }
   else if (key === "crown") { az = Math.PI / 2; el = 0.12; dist *= 0.92; }
   else if (key === "gears") { az = -0.9; el = 1.02; }
   else if (key === "layers") { az = 0.05; el = 0.16; dist *= 1.06; }
@@ -421,12 +527,17 @@ function placeCamera(name, apply) {
     target.z + dist * Math.sin(el),
   );
   S.camera.lookAt(target);
+  if (S.camera.isOrthographicCamera) {
+    S.orthoHalfHeight = Math.tan((S.fov * Math.PI / 180) / 2) * dist;
+    applyOrthoFrustum();
+    S.camera.updateProjectionMatrix();
+  }
   S.controls.update();
   requestRender(true);
 }
 
 function fitDistance() {
-  const fov = (S.camera?.fov || 32) * Math.PI / 180;
+  const fov = (S.fov || S.camera?.fov || 32) * Math.PI / 180;
   return Math.max(12, (S.radius || 25) / Math.sin(fov / 2) * 1.18);
 }
 
@@ -1142,8 +1253,9 @@ function cameraState() {
     position: position.toArray(),
     target: target.toArray(),
     distance: position.distanceTo(target),
-    fov: S.camera.fov,
-    aspect: S.camera.aspect,
+    fov: S.camera.fov || S.fov,
+    aspect: S.camera.aspect || S.aspect,
+    projection: S.projection,
     minDistance: S.controls.minDistance,
     maxDistance: S.controls.maxDistance,
   };
@@ -1223,6 +1335,12 @@ function zoomAt(clientX, clientY, factor) {
       S.camera.lookAt(S.controls.target);
       S.camera.updateMatrixWorld();
     }
+  }
+  if (S.camera.isOrthographicCamera) {
+    S.orthoHalfHeight = Math.max(1,
+      S.orthoHalfHeight * Math.max(0.01, Number(factor) || 1));
+    applyOrthoFrustum();
+    S.camera.updateProjectionMatrix();
   }
   requestRender(true);
   return cameraState();

@@ -134,6 +134,7 @@ from .parts import build_scene
 from .revision import RenderGenerationError, RevisionConflict
 from .schema import ESSENTIAL, SCHEMA, Spec, new_spec
 from .solver import solve
+from .starters import DEFAULT_STARTER, build_starter, starter_catalog
 from .store import ConversationStore, default_db_path, new_id as new_store_id
 from .verify import summary, verify
 
@@ -582,6 +583,162 @@ def _bind_commit(session) -> None:
     studio.on_commit = persist
 
 
+# -- design library -------------------------------------------------------
+def _design_data(payload) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    return data if isinstance(data, dict) else payload
+
+
+def _design_summary(payload) -> dict:
+    data = _design_data(payload)
+    case = data.get("case") or {}
+    dial = data.get("dial") or {}
+    hands = data.get("hands") or {}
+    movement = data.get("movement") or {}
+    strap = data.get("strap") or {}
+    derived = data.get("derived") or {}
+    return {
+        "diameter_mm": case.get("diameter_mm"),
+        "thickness_mm": case.get("thickness_mm"),
+        "lug_to_lug_mm": case.get("lug_to_lug_mm"),
+        "material": case.get("material"),
+        "finish": case.get("finish"),
+        "bezel": case.get("bezel"),
+        "water_resistance_m": case.get("water_resistance_m"),
+        "dial_color": dial.get("color"),
+        "dial_finish": dial.get("finish"),
+        "index_style": dial.get("index_style"),
+        "date_window": dial.get("date_window"),
+        "hands_style": hands.get("style"),
+        "strap": strap.get("material"),
+        "movement": movement.get("kind"),
+        "complications": sorted((movement.get("complications") or {}).keys()),
+        "mass_g": derived.get("mass_g"),
+    }
+
+
+def _stored_validation(payload) -> dict:
+    try:
+        spec = Spec.from_dict(payload) if isinstance(payload, dict) and payload.get("data") else None
+        issues = spec.validate() if spec else []
+    except Exception:  # noqa: BLE001 - metadata must never break the gallery
+        issues = []
+    errors = [row for row in issues if row.get("level") == "error"]
+    warnings = [row for row in issues if row.get("level") == "warning"]
+    return {
+        "status": "valid" if not errors else "review",
+        "ok": not errors,
+        "errors": len(errors),
+        "warnings": len(warnings),
+    }
+
+
+def _design_metadata(session_id: str, payload, *, checksum: str = "",
+                     revision: int = 0, updated_at: float = 0.0,
+                     name: str = "", validation: dict | None = None,
+                     live: bool = False, checks: dict | None = None) -> dict:
+    data = _design_data(payload)
+    meta = data.get("meta") or {}
+    summary = _design_summary(payload)
+    item = {
+        "session_id": session_id,
+        "name": str(name or meta.get("name") or "Untitled"),
+        "checksum": str(checksum or ""),
+        "revision": int(revision or 0),
+        "version": int(meta.get("version") or revision or 0),
+        "updated_at": float(updated_at or 0.0),
+        "mass_g": summary.get("mass_g"),
+        "summary": summary,
+        "validation": validation or _stored_validation(payload),
+        "live": bool(live),
+    }
+    if checks is not None:
+        item["checks"] = checks
+    return item
+
+
+def _live_design_for(session) -> dict:
+    studio = session.studio
+    with studio.lock:
+        payload = _clean_spec_payload(studio.spec)
+        checksum = str(studio.solved.get("derived.checksum") or "")
+        revision = int(studio.revision or 0)
+        issues = [row for row in studio.solved.validate() if row.get("level") == "error"]
+        checks = list(studio.checks or [])
+        summary = dict(studio.summary or {})
+    failed = sum(1 for row in checks if row.get("passed") is False)
+    validation = {
+        "status": "valid" if not issues and not failed else "review",
+        "ok": not issues and not failed,
+        "errors": len(issues),
+        "warnings": sum(1 for row in checks if row.get("verdict") == "warn"),
+        "checks_failed": failed,
+        "checks_total": len(checks),
+    }
+    return _design_metadata(
+        session.session_id, payload, checksum=checksum, revision=revision,
+        updated_at=time.time(), name=session.title,
+        validation=validation, live=True,
+        checks={"failed": failed, "total": len(checks),
+                "status": summary.get("status") or ""})
+
+
+def _design_list(current_session) -> list[dict]:
+    live = {}
+    for item in SESSIONS.list():
+        sid = str(item.get("session_id") or "")
+        if not sid:
+            continue
+        try:
+            live[sid] = _live_design_for(SESSIONS.get(sid))
+        except Exception:  # noqa: BLE001 - one broken session must not hide the rest
+            continue
+    stored = []
+    for row in get_store().list_designs():
+        sid = str(row.get("session_id") or "")
+        if not sid or sid in live:
+            continue
+        stored.append(_design_metadata(
+            sid, row.get("spec") or {}, checksum=row.get("checksum") or "",
+            revision=row.get("revision") or 0,
+            updated_at=row.get("updated_at") or 0.0))
+    items = list(live.values()) + stored
+    items.sort(key=lambda item: item.get("updated_at") or 0.0, reverse=True)
+    # The session the browser is looking at is always first so it is obvious.
+    current = str(getattr(current_session, "session_id", "") or "")
+    items.sort(key=lambda item: 0 if item.get("session_id") == current else 1)
+    return items
+
+
+def _ensure_design_session(session_id: str, *, create: bool = False):
+    """Resolve a live session, restoring a persisted design when necessary."""
+    sid = SESSIONS.normalize_id(session_id)
+    existed = SESSIONS.has(sid)
+    if not existed and not create and get_store().get_design(sid) is None:
+        return None
+    session = SESSIONS.get(sid)
+    _bind_commit(session)
+    if not existed and sid != "default":
+        stored = get_store().get_design(sid)
+        payload = (stored or {}).get("spec") if isinstance(stored, dict) else None
+        if isinstance(payload, dict) and payload.get("data"):
+            _restore_design(session, payload, "Opened design")
+    return session
+
+
+def _commit_created(session, spec, label: str = "Created design") -> None:
+    _bind_commit(session)
+    with session._lock:
+        session.studio.commit(spec, label=label, component="design")
+        session.versions.clear()
+        session.redo_stack.clear()
+        session.take_checkpoint(label, "initial", force=True)
+    _save_design(session, label=label)
+
+
+
 def _create_conversation(source_session, body: dict) -> tuple[dict, object]:
     """Create a conversation with its own design session.
 
@@ -863,6 +1020,14 @@ class Handler(BaseHTTPRequestHandler):
     def _api_get(self, route: str, query: dict) -> None:
         session = self._session(query)
         studio = session.studio
+        if route == "/api/starters":
+            self._json(200, {"starters": starter_catalog(),
+                             "default": DEFAULT_STARTER})
+            return
+        if route == "/api/designs":
+            self._json(200, {"designs": _design_list(session),
+                             "current": session.session_id})
+            return
         if route == "/api/conversations":
             search = (query.get("q") or [""])[0]
             self._json(200, {"conversations": get_store().list_conversations(search),
@@ -1196,6 +1361,83 @@ class Handler(BaseHTTPRequestHandler):
                     if wanted != studio.revision:
                         raise RevisionConflict(wanted, studio.revision)
 
+        if route == "/api/designs":
+            starter = str(body.get("starter") or DEFAULT_STARTER)
+            name = str(body.get("name") or "").strip()
+            try:
+                spec = build_starter(starter, name or None)
+            except KeyError:
+                self._error(400, f"unknown starter {starter!r}")
+                return
+            created = SESSIONS.create(name or str(spec.get("meta.name") or ""))
+            _commit_created(created, spec, "Created design")
+            self._json(200, {"session_id": created.session_id,
+                             "design": _live_design_for(created),
+                             "state": created.studio.snapshot()})
+            return
+        if route == "/api/designs/duplicate":
+            source_id = str(body.get("session_id") or session.session_id)
+            source = _ensure_design_session(source_id)
+            if source is None:
+                self._error(404, f"unknown design {source_id!r}")
+                return
+            with source.studio.lock:
+                spec = source.studio.spec.copy()
+            base_name = str(spec.get("meta.name") or "Untitled")
+            name = str(body.get("name") or f"{base_name} copy").strip()
+            spec.data["meta"]["name"] = name
+            created = SESSIONS.create(name)
+            _commit_created(created, spec, "Duplicated design")
+            self._json(200, {"session_id": created.session_id,
+                             "design": _live_design_for(created),
+                             "state": created.studio.snapshot()})
+            return
+        if route == "/api/designs/rename":
+            sid = SESSIONS.normalize_id(str(body.get("session_id") or session.session_id))
+            name = str(body.get("name") or "").strip()
+            if not name:
+                self._error(400, "name is required")
+                return
+            live = SESSIONS.get(sid) if SESSIONS.has(sid) else None
+            stored = get_store().rename_design(sid, name)
+            if live is not None:
+                live.title = name
+                # ``snapshot()`` reports the solved copy, so a rename must touch
+                # both documents; otherwise the library card and the opened
+                # design disagree until the next solve.
+                for target in (live.studio.spec, live.studio.solved):
+                    target.data.setdefault("meta", {})["name"] = name
+                _save_design(live, label="Renamed design")
+            if live is None and stored is None:
+                self._error(404, f"unknown design {sid!r}")
+                return
+            item = (_live_design_for(live) if live is not None else
+                    _design_metadata(sid, (stored or {}).get("spec") or {},
+                                     checksum=(stored or {}).get("checksum") or "",
+                                     revision=(stored or {}).get("revision") or 0,
+                                     updated_at=(stored or {}).get("updated_at") or 0.0))
+            self._json(200, {"design": item, "designs": _design_list(session)})
+            return
+        if route == "/api/designs/delete":
+            sid = SESSIONS.normalize_id(str(body.get("session_id") or ""))
+            if not sid or sid == "default":
+                self._error(400, "the default design cannot be deleted")
+                return
+            dropped = SESSIONS.drop(sid)
+            deleted = get_store().delete_design(sid)
+            self._json(200, {"deleted": bool(dropped or deleted),
+                             "designs": _design_list(session)})
+            return
+        if route == "/api/designs/open":
+            sid = SESSIONS.normalize_id(str(body.get("session_id") or ""))
+            target = _ensure_design_session(sid)
+            if target is None:
+                self._error(404, f"unknown design {sid!r}")
+                return
+            self._json(200, {"session_id": target.session_id,
+                             "design": _live_design_for(target),
+                             "state": target.studio.snapshot()})
+            return
         if route == "/api/conversations":
             conversation, target = _create_conversation(session, body)
             payload = _conversation_payload(conversation, target,
@@ -1827,8 +2069,16 @@ class Handler(BaseHTTPRequestHandler):
 
         elif route == "/api/reset":
             preset = body.get("preset")
+            starter = body.get("starter")
             name = body.get("name") or "Untitled"
-            if preset:
+            if starter:
+                try:
+                    spec = build_starter(str(starter),
+                                         name if name != "Untitled" else None)
+                except KeyError:
+                    self._error(400, f"unknown starter {starter!r}")
+                    return
+            elif preset:
                 prompt = preset_prompt(str(preset)) or f"{preset} watch"
                 spec = parse(prompt, name=name).spec
             else:

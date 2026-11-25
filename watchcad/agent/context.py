@@ -500,6 +500,16 @@ class SessionManager:
                      "pending": s.pending is not None}
                     for s in self._sessions.values()]
 
+    def rename(self, session_id: str, title: str) -> bool:
+        """Rename a live session.  Returns False when it is not live."""
+        sid = self.normalize_id(session_id)
+        with self._lock:
+            session = self._sessions.get(sid)
+            if session is None:
+                return False
+            session.title = str(title or "").strip() or session.title
+            return True
+
     def update_default_title(self, title: str) -> None:
         with self._lock:
             session = self._sessions.get("default")

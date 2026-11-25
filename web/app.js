@@ -76,6 +76,16 @@ const WORKSPACE = {
   restoreId: null,
   compare: new Set(),
 };
+// The design library is a thin view over real persisted specifications.  It
+// never fabricates a preview: each thumbnail is drawn from the solved summary.
+const LIBRARY = {
+  starters: [],
+  designs: [],
+  loading: false,
+  error: "",
+  loaded: false,
+  busy: "",
+};
 const MOVEMENT = {
   catalog: null,
   list: [],
@@ -83,6 +93,26 @@ const MOVEMENT = {
   proposal: null,
   loading: false,
   error: "",
+};
+// Engineering references are persisted evidence, never geometry.  The
+// workbench reads only real backend records; it never fabricates a thumbnail
+// or a measurement.  A comparison report is held in memory until another
+// reference is opened.
+const REFERENCE = {
+  items: [],
+  detail: null,
+  selected: "",
+  views: [],
+  projections: [],
+  kinds: [],
+  loading: false,
+  loaded: false,
+  detailLoading: false,
+  detailError: "",
+  error: "",
+  busy: "",
+  compare: null,
+  proposals: {},
 };
 const DIAL_SWATCHES = [
   ["black", "#14171c"], ["blue", "#1c3f6e"], ["green", "#204436"],
@@ -211,7 +241,11 @@ function renderMarkdown(text) {
 
 const fmt = (value, digits = 2) => {
   const n = Number(value);
-  return Number.isFinite(n) ? n.toFixed(digits).replace(/\.?0+$/, "") : "—";
+  if (!Number.isFinite(n)) return "—";
+  const text = n.toFixed(digits);
+  // Only trim zeros that belong to a fractional part: 90 with zero digits
+  // must stay "90", not collapse to "9".
+  return text.includes(".") ? text.replace(/0+$/, "").replace(/\.$/, "") : text;
 };
 
 const slug = (text) => String(text || "watch").toLowerCase()
@@ -252,6 +286,15 @@ function rememberSession(id) {
       const clear = $(`#${id}`);
       if (clear) clear.hidden = true;
     }
+    // References, calibrations and measurements are session-scoped evidence.
+    REFERENCE.loaded = false;
+    REFERENCE.items = [];
+    REFERENCE.detail = null;
+    REFERENCE.selected = "";
+    REFERENCE.compare = null;
+    REFERENCE.proposals = {};
+    REFERENCE.error = "";
+    REFERENCE.detailError = "";
   }
   AGENT.sessionId = id;
   try {
@@ -382,6 +425,14 @@ async function boot() {
     renderDesignReferences();
   });
   $("#designPanel").addEventListener("change", onDesignChange);
+  $("#btnNewDesign")?.addEventListener("click", newDesign);
+  $("#btnNewDesignTop")?.addEventListener("click", newDesign);
+  $("#btnRefreshDesigns")?.addEventListener("click", async () => {
+    LIBRARY.loaded = false;
+    await loadLibrary(true);
+    toast("design library refreshed");
+  });
+  bindInspector();
   $("#btnOptimise").addEventListener("click", runOptimisation);
   ["optimiseAxisX", "optimiseAxisY"].forEach((id) => {
     $(`#${id}`)?.addEventListener("change", () => {
@@ -402,6 +453,19 @@ async function boot() {
   });
   $("#btnSnapshot")?.addEventListener("click", createSnapshot);
   $("#btnRefreshVersions")?.addEventListener("click", loadVersions);
+  $("#btnAddReference")?.addEventListener("click", () => $("#referenceUpload")?.click?.());
+  $("#referenceUpload")?.addEventListener("change", (event) => {
+    const file = event.target?.files?.[0];
+    uploadReferenceFile(file);
+    if (event.target) event.target.value = "";
+  });
+  $("#btnRefreshReferences")?.addEventListener("click", async () => {
+    REFERENCE.loaded = false;
+    await loadReferences(true);
+    toast("references refreshed");
+  });
+  $("#referenceDetail")?.addEventListener("submit", onReferenceSubmit);
+  $("#referenceDetail")?.addEventListener("click", onReferenceClick);
   $("#btnMovementSearch").addEventListener("click", loadMovementList);
   $("#movementSearch").addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); loadMovementList(); }
@@ -482,6 +546,33 @@ async function boot() {
     // session changes and can invalidate in-flight scene loads.
     rememberSession(state.session?.session_id || currentSession());
     appliedRevision = Number(state.revision || 0) || appliedRevision;
+    // First launch: the canonical server default is a bare diver with no
+    // strap. Seed the flagship integrated-bracelet watch once per browser
+    // profile so the studio opens on a considered, fully specified timepiece.
+    // Non-browser harnesses keep the server default untouched.
+    try {
+      const seeded = window.localStorage?.getItem("watchcad.seeded");
+      if (document.body && !seeded && state.spec?.data?.strap?.material === "none") {
+        const flagship = await api("/api/reset", {
+          starter: "integrated-luxury", name: "Aurelian 42",
+        });
+        if (flagship?.spec) {
+          STATE = flagship;
+          const seededSession = flagship.session?.session_id || currentSession();
+          rememberSession(seededSession);
+          appliedRevision = Number(flagship.revision || 0) || appliedRevision;
+          window.localStorage?.setItem("watchcad.seeded", "1");
+          // Reset writes the starter name into the spec; sync the session title
+          // so the design library shows "Aurelian 42" instead of a session id.
+          try {
+            await api("/api/designs/rename", {
+              session_id: seededSession, name: "Aurelian 42",
+            });
+            LIBRARY.loaded = false;
+          } catch { /* the design remains usable with its session title */ }
+        }
+      }
+    } catch { /* a read-only harness keeps the starter design */ }
     IDEAS = Object.fromEntries((schema.ideas || []).map((item) => [item.id, item.prompt]));
     setComponents(components);
     renderExamples();
@@ -504,11 +595,13 @@ function renderAll() {
   renderChat();
   renderAgent();
   renderDesignPanel();
+  renderInspector();
   renderOptimisation();
   renderCritic();
   renderMovement();
   renderComponentTree();
   renderVerificationDock();
+  renderReferences();
   renderTimelineDock();
   renderComparisonDock();
 }
@@ -531,11 +624,13 @@ function applyState(state, options = {}) {
   if (options.spec === false) syncFormValues();
   else renderSpec();
   renderDesignPanel();
+  renderInspector();
   renderOptimisation();
   renderCritic();
   renderMovement();
   renderComponentTree();
   renderVerificationDock();
+  if (activeTab === "references") renderReferences();
   if (options.scene !== false
       && (checksum !== previous || revision !== previousRevision)) scheduleScene();
   renderSessionChip();
@@ -562,10 +657,15 @@ const WORKSPACE_COPY = {
     label: "Optimisation Lab",
     hint: "Compare deterministic candidates; nothing applies without confirmation.",
   },
+  mydesigns: {
+    label: "My Designs",
+    hint: "Every card is a canonical specification; open one to continue.",
+  },
 };
 
 function setWorkspace(name) {
-  const next = ["design", "engineering", "optimise"].includes(name) ? name : "design";
+  const next = ["design", "engineering", "optimise", "mydesigns"].includes(name)
+    ? name : "design";
   if (document.body?.dataset) document.body.dataset.workspace = next;
   $$("#workspaces button").forEach((button) =>
     button.classList.toggle("active", button.dataset.workspace === next));
@@ -578,8 +678,8 @@ function setWorkspace(name) {
   if (next === "design") renderDesignPanel();
   if (next === "optimise") { renderOptimisation(); renderComparisonDock(); }
   if (next === "engineering") renderVerificationDock();
-  ensureViewerSize();
-  requestRender();
+  if (next === "mydesigns") renderMyDesigns();
+  if (next !== "mydesigns") { ensureViewerSize(); requestRender(); }
 }
 
 /* --------------------------------------------------------- design studio */
@@ -688,7 +788,6 @@ async function generateVariations() {
     const data = await api("/api/agent/variants");
     AGENT.variants = data.variants || [];
     renderDesignVariations();
-    renderAgentVariants();
     toast(AGENT.variants.length
       ? `${AGENT.variants.length} alternatives ready; review before applying`
       : "no alternative changes were available for this design");
@@ -699,7 +798,474 @@ async function generateVariations() {
   }
 }
 
-/* ------------------------------------------------------ optimisation lab */
+/* ------------------------------------------------------ design library */
+const LIBRARY_BASIC = /diameter|thickness|width|length|height|material|finish|colou?r|style|water|crystal|bezel|crown|winding|kind|count|date|lume|index/;
+
+function swatchHex(name) {
+  const text = String(name || "").trim();
+  if (/^#([0-9a-f]{6}|[0-9a-f]{3})$/i.test(text)) return text;
+  const hit = DIAL_SWATCHES.find(([key]) => text.toLowerCase().includes(key));
+  return hit ? hit[1] : "#2b3037";
+}
+
+/* A gallery thumbnail derived from the solved summary, never a stored image.
+   It is a spec preview: colour, bezel, indices and strap family come from the
+   real specification the card describes. */
+function watchThumbSvg(summary = {}) {
+  const dial = swatchHex(summary.dial_color);
+  const bezel = String(summary.bezel || "plain");
+  const strap = String(summary.strap || "none");
+  const indices = String(summary.index_style || "applied batons");
+  const bracelet = strap.includes("bracelet") || strap === "steel bracelet";
+  const rubber = strap.includes("rubber") || strap.includes("nato");
+  const bezelRing = bezel === "dive" ? "#1d2128" : bezel === "coin-edge" ? "#b9bec6" : "#8f959c";
+  const ticks = [];
+  const count = indices.includes("numerals") ? 12 : 12;
+  for (let i = 0; i < count; i += 1) {
+    const angle = (i / count) * Math.PI * 2 - Math.PI / 2;
+    const inner = i % 3 === 0 ? 27 : 30;
+    const x1 = 60 + Math.cos(angle) * inner;
+    const y1 = 60 + Math.sin(angle) * inner;
+    const x2 = 60 + Math.cos(angle) * 37;
+    const y2 = 60 + Math.sin(angle) * 37;
+    ticks.push(`<line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="#d7dbe2" stroke-width="${i % 3 === 0 ? 2.2 : 1.1}" stroke-linecap="round"/>`);
+  }
+  const strapTop = bracelet
+    ? `<rect x="49" y="0" width="22" height="22" rx="2" fill="#7d838c"/><rect x="52" y="4" width="16" height="3" fill="#5c626b"/>`
+    : rubber
+      ? `<rect x="50" y="0" width="20" height="20" rx="3" fill="#20242b"/>`
+      : "";
+  const strapBottom = bracelet
+    ? `<rect x="49" y="98" width="22" height="22" rx="2" fill="#7d838c"/><rect x="52" y="101" width="16" height="3" fill="#5c626b"/>`
+    : rubber
+      ? `<rect x="50" y="100" width="20" height="20" rx="3" fill="#20242b"/>`
+      : "";
+  return `<svg viewBox="0 0 120 120" role="img" aria-label="Specification preview">
+    ${strapTop}${strapBottom}
+    <circle cx="60" cy="60" r="46" fill="#20242b" stroke="#9aa0a8" stroke-width="2"/>
+    <circle cx="60" cy="60" r="41" fill="none" stroke="${bezelRing}" stroke-width="${bezel === "plain" ? 1.4 : 4}"/>
+    <circle cx="60" cy="60" r="35" fill="${dial}" stroke="rgba(255,255,255,.16)" stroke-width="0.8"/>
+    ${ticks.join("")}
+    <rect x="72" y="56" width="9" height="8" rx="1" fill="#0e1014" stroke="#c9a36a" stroke-width="0.6"/>
+    <polygon points="60,60 57,61 60,36 63,61" fill="#e7eaef"/>
+    <polygon points="60,60 58,62 80,60 58,58" fill="#e7eaef"/>
+    <circle cx="60" cy="60" r="2" fill="#c9a36a"/>
+  </svg>`;
+}
+
+function librarySpecText(summary = {}) {
+  const bits = [];
+  if (summary.diameter_mm) bits.push(`Ø ${fmt(summary.diameter_mm, 1)} mm`);
+  if (summary.thickness_mm) bits.push(`${fmt(summary.thickness_mm, 1)} mm thick`);
+  if (summary.water_resistance_m) bits.push(`${summary.water_resistance_m} m`);
+  if (summary.material) bits.push(String(summary.material).replace("316L ", ""));
+  if (summary.strap) bits.push(summary.strap);
+  return bits;
+}
+
+function librarySpecLines(summary = {}) {
+  return librarySpecText(summary)
+    .map((bit) => `<span>${esc(bit)}</span>`).join("");
+}
+
+function formatWhen(stamp) {
+  const value = Number(stamp);
+  if (!Number.isFinite(value) || !value) return "—";
+  try {
+    return new Date(value * 1000).toLocaleDateString(undefined,
+      { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  } catch { return String(value); }
+}
+
+async function loadLibrary(force = false) {
+  if (LIBRARY.loading) return;
+  if (LIBRARY.loaded && !force) return;
+  LIBRARY.loading = true;
+  LIBRARY.error = "";
+  renderMyDesigns();
+  try {
+    const [starters, designs] = await Promise.all([
+      api("/api/starters"), api("/api/designs"),
+    ]);
+    LIBRARY.starters = starters.starters || [];
+    LIBRARY.designs = designs.designs || [];
+    LIBRARY.loaded = true;
+  } catch (error) {
+    LIBRARY.error = error.message;
+  } finally {
+    LIBRARY.loading = false;
+    renderMyDesigns();
+  }
+}
+
+function visibleLibraryDesigns() {
+  const current = currentSession();
+  // The server's factory default is a fallback, not a user design.  Keep it
+  // visible only when it is the session currently open.
+  return LIBRARY.designs.filter((design) =>
+    String(design.session_id || "") !== "default"
+    || String(design.session_id || "") === current);
+}
+
+function renderMyDesigns() {
+  const startersBox = $("#starterGallery");
+  const grid = $("#designGrid");
+  if (!startersBox || !grid) return;
+  const inLibrary = document.body?.dataset?.workspace === "mydesigns";
+  if (!LIBRARY.loaded && !LIBRARY.loading && inLibrary) loadLibrary();
+  const designs = visibleLibraryDesigns();
+
+  const count = $("#designCount");
+  if (count) {
+    count.textContent = LIBRARY.loaded
+      ? `${designs.length} saved design${designs.length === 1 ? "" : "s"}`
+      : LIBRARY.loading ? "loading…" : "";
+  }
+
+  if (!LIBRARY.loaded && !LIBRARY.loading) {
+    startersBox.innerHTML = `<div class="empty-note">Open this workspace to load the starters.</div>`;
+  } else if (LIBRARY.loading && !LIBRARY.loaded) {
+    startersBox.innerHTML = `<div class="empty-note">Loading starters…</div>`;
+  } else if (LIBRARY.error) {
+    startersBox.innerHTML = `<div class="empty-note">Starters unavailable: ${esc(LIBRARY.error)}</div>`;
+  } else {
+    startersBox.innerHTML = LIBRARY.starters.map((starter) => `<article class="starter-card ${starter.default ? "is-default" : ""}">
+      ${starter.default ? `<span class="default-flag">default</span>` : ""}
+      <div class="starter-art">${watchThumbSvg(starter.summary)}</div>
+      <div class="starter-body">
+        <span class="starter-tagline">${esc(starter.tagline || "starter")}</span>
+        <h3>${esc(starter.name)}</h3>
+        <p>${esc(starter.description || "")}</p>
+        <div class="starter-tags">${(starter.tags || []).map((tag) => `<span>${esc(tag)}</span>`).join("")}</div>
+        <div class="starter-spec">${librarySpecLines(starter.summary)}</div>
+        <div class="starter-actions">
+          <button class="btn primary small" data-library-create="${esc(starter.id)}">Start design</button>
+          <button class="btn small" data-library-brief="${esc(starter.id)}" title="Send this starter brief to the assistant">Brief</button>
+        </div>
+      </div>
+    </article>`).join("");
+  }
+
+  if (!LIBRARY.loaded && !LIBRARY.loading) {
+    grid.innerHTML = `<div class="empty-note">Open this workspace to load your designs.</div>`;
+    return;
+  }
+  if (LIBRARY.loading && !LIBRARY.loaded) {
+    grid.innerHTML = `<div class="empty-note">Loading designs…</div>`;
+    return;
+  }
+  if (!designs.length) {
+    grid.innerHTML = `<div class="empty-note">No saved designs yet. Start from a starter above; every edit is saved automatically.</div>`;
+    return;
+  }
+  const current = currentSession();
+  grid.innerHTML = designs.map((design) => {
+    const id = String(design.session_id || "");
+    const validation = design.validation || {};
+    const status = validation.status || (validation.ok ? "valid" : "review");
+    const label = status === "valid" ? "validated" : "review needed";
+    return `<article class="design-card ${id === current ? "current" : ""}" data-design-card="${esc(id)}">
+      <div class="design-thumb">${watchThumbSvg(design.summary)}</div>
+      <div class="design-body">
+        <div class="design-name-row">
+          <h3 title="${esc(design.name)}">${esc(design.name || "Untitled")}</h3>
+          ${id === current ? `<span class="current-flag">open</span>` : ""}
+        </div>
+        <div class="design-meta">
+          <span>v${esc(design.version || design.revision || 0)}</span>
+          <span>${esc(formatWhen(design.updated_at))}</span>
+          <span>${esc(librarySpecText(design.summary).join(" · "))}</span>
+        </div>
+        <div class="design-validation">
+          <span class="status-dot ${esc(status)}"></span>
+          <span>${esc(label)}</span>
+          ${validation.checks_failed ? `<b>· ${validation.checks_failed} failing</b>` : ""}
+        </div>
+        <div class="design-actions-row">
+          <button class="btn small" data-library-open="${esc(id)}">Open</button>
+          <button class="btn small" data-library-duplicate="${esc(id)}">Duplicate</button>
+          <button class="btn small" data-library-rename="${esc(id)}">Rename</button>
+          <button class="btn small" data-library-export="${esc(id)}">Export</button>
+          <button class="btn small danger" data-library-delete="${esc(id)}" title="Delete this design">Delete</button>
+        </div>
+      </div>
+    </article>`;
+  }).join("");
+}
+
+async function applyOpenedDesign(payload, message) {
+  if (!payload?.state) return;
+  CHAT.prevSpec = null;
+  CHAT.messages.push({ role: "assistant", lead: message });
+  applyState(payload.state, { scene: true });
+  renderChat();
+  LIBRARY.loaded = false;
+  setWorkspace("design");
+  await loadLibrary(true);
+}
+
+async function newDesign() {
+  if (!LIBRARY.loaded) await loadLibrary();
+  const starter = LIBRARY.starters.find((row) => row.default) || LIBRARY.starters[0];
+  if (starter) return createDesignFromStarter(starter.id);
+  setWorkspace("mydesigns");
+  toast("choose a starter to begin", true);
+}
+
+async function createDesignFromStarter(starterId) {
+  if (!starterId || LIBRARY.busy) return;
+  LIBRARY.busy = "create";
+  setLoading(true, "creating a design");
+  try {
+    const payload = await api("/api/designs", { starter: starterId });
+    await applyOpenedDesign(payload,
+      `Created ${payload.design?.name || "a new design"} from the ${starterId.replaceAll("-", " ")} starter. Every dimension is the canonical spec.`);
+    toast(`created ${payload.design?.name || "design"}`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    LIBRARY.busy = "";
+    setLoading(false);
+  }
+}
+
+async function openDesignById(sessionId) {
+  if (!sessionId || LIBRARY.busy) return;
+  LIBRARY.busy = "open";
+  setLoading(true, "opening the design");
+  try {
+    const payload = await api("/api/designs/open", { session_id: sessionId });
+    await applyOpenedDesign(payload,
+      `Opened ${payload.design?.name || "design"}. The mesh is rebuilt from its specification.`);
+    toast(`opened ${payload.design?.name || "design"}`);
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    LIBRARY.busy = "";
+    setLoading(false);
+  }
+}
+
+async function duplicateDesignById(sessionId) {
+  if (!sessionId || LIBRARY.busy) return;
+  LIBRARY.busy = "duplicate";
+  setLoading(true, "duplicating the design");
+  try {
+    const payload = await api("/api/designs/duplicate", { session_id: sessionId });
+    await applyOpenedDesign(payload,
+      `Duplicated the design as ${payload.design?.name || "a copy"}. The copy has its own session and history.`);
+    toast("duplicated design");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    LIBRARY.busy = "";
+    setLoading(false);
+  }
+}
+
+async function renameDesignById(sessionId) {
+  if (!sessionId || LIBRARY.busy) return;
+  const card = LIBRARY.designs.find((row) => row.session_id === sessionId);
+  const ask = typeof window.prompt === "function" ? window.prompt : null;
+  const name = ask ? ask.call(window, "Design name", card?.name || "Untitled") : null;
+  if (name === null || !String(name).trim()) return;
+  LIBRARY.busy = "rename";
+  try {
+    await api("/api/designs/rename", { session_id: sessionId, name: String(name).trim() });
+    if (sessionId === currentSession() && STATE?.spec?.data?.meta) {
+      STATE.spec.data.meta.name = String(name).trim();
+      renderHeader();
+    }
+    LIBRARY.loaded = false;
+    await loadLibrary(true);
+    toast("renamed design");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    LIBRARY.busy = "";
+  }
+}
+
+async function deleteDesignById(sessionId) {
+  if (!sessionId || LIBRARY.busy) return;
+  if (!confirm("Delete this design? Its saved specification and history will be removed. This cannot be undone.")) return;
+  LIBRARY.busy = "delete";
+  try {
+    await api("/api/designs/delete", { session_id: sessionId });
+    LIBRARY.loaded = false;
+    await loadLibrary(true);
+    toast("deleted design");
+  } catch (error) {
+    toast(error.message, true);
+  } finally {
+    LIBRARY.busy = "";
+  }
+}
+
+async function exportDesignById(sessionId) {
+  if (!sessionId) return;
+  if (sessionId === currentSession()) { saveSpec(); return; }
+  await openDesignById(sessionId);
+  if (sessionId === currentSession()) saveSpec();
+}
+
+/* ------------------------------------------------------- contextual inspector */
+function schemaFieldByPath(path) {
+  const [group, name] = String(path || "").split(".");
+  return (SCHEMA?.groups?.[group] || []).find((field) => field.name === name) || null;
+}
+
+function uniqueSchemaFields(paths) {
+  const seen = new Set();
+  const out = [];
+  for (const path of paths || []) {
+    if (seen.has(path)) continue;
+    const field = schemaFieldByPath(path);
+    if (!field) continue;
+    seen.add(path);
+    out.push(field);
+  }
+  return out;
+}
+
+function inspectorComponent() {
+  return componentForDetail(CRITIC.focus)
+    || (V.selectedComponent ? componentById(V.selectedComponent) : null);
+}
+
+function renderInspector() {
+  const holder = $("#contextInspector");
+  if (!holder || !STATE || !SCHEMA) return;
+  const component = inspectorComponent();
+  const spec = STATE.spec.data;
+  const provenance = STATE.spec.provenance || {};
+  const locks = new Set(STATE.spec.locks || []);
+  const focusBox = $("#inspectorFocus");
+  const focusName = $("#inspectorFocusName");
+  if (focusBox) focusBox.hidden = !component;
+  if (focusName) focusName.textContent = component?.label || "—";
+
+  const wholeDesign = [
+    "case.diameter_mm", "case.thickness_mm", "case.material", "case.finish",
+    "dial.color", "dial.finish", "dial.index_style", "hands.style",
+    "strap.material", "movement.kind",
+  ];
+  const fields = component
+    ? uniqueSchemaFields(component.fields)
+    : uniqueSchemaFields(wholeDesign);
+  const basic = [];
+  const advanced = [];
+  for (const field of fields) {
+    if (field.essential || LIBRARY_BASIC.test(field.name)) basic.push(field);
+    else advanced.push(field);
+  }
+  const render = (list) => list
+    .map((field) => renderField(field, spec, provenance, locks)).join("");
+
+  const checks = component ? checksForComponent(component) : [];
+  const failing = checks.filter((check) => check.passed === false);
+  const checkList = checks.length
+    ? `<div class="inspector-group"><h3>Validation <span>${checks.length - failing.length}/${checks.length}</span></h3>
+        ${checks.map((check) => `<div class="component-check ${check.passed === false ? "fail" : "pass"}">
+          <span>${esc(check.title || check.id)}</span>
+          <b>${esc(check.passed === false ? "fail" : (check.verdict || "pass"))}</b>
+        </div>`).join("")}</div>`
+    : "";
+
+  const description = component?.description
+    || "Select a component in the assembly or the viewport to edit only its properties.";
+
+  holder.innerHTML = `<div class="inspector-group">
+      <h3>${esc(component?.label || "Whole design")} <span>${fields.length}</span></h3>
+      <p class="inspector-empty">${esc(description)}</p>
+      ${basic.length ? render(basic) : `<p class="inspector-empty">This component has no directly writable field.</p>`}
+    </div>
+    ${advanced.length ? `<details class="inspector-advanced">
+      <summary>Advanced · ${advanced.length}</summary>
+      ${render(advanced)}
+    </details>` : ""}
+    ${checkList}`;
+}
+
+function bindInspector() {
+  const holder = $("#contextInspector");
+  if (!holder?.addEventListener) return;
+  holder.addEventListener("change", onFieldChange);
+  holder.addEventListener("click", onFieldStep);
+}
+
+/* -------------------------------------------------------- assistant drawer */
+function toggleAiDrawer(force) {
+  const drawer = $("#aiDrawer");
+  if (!drawer) return;
+  const open = force === undefined ? !drawer.classList.contains("open") : Boolean(force);
+  drawer.classList.toggle("open", open);
+  drawer.setAttribute?.("aria-hidden", String(!open));
+  const toggle = $("#btnAiToggle");
+  toggle?.setAttribute?.("aria-expanded", String(open));
+  if (open) {
+    try { setTimeout(() => $("#prompt")?.focus?.(), 60); } catch { /* no timers */ }
+  }
+}
+
+/* ------------------------------------------------------- viewport display */
+function setProjectionMode(name) {
+  const mode = name === "orthographic" ? "orthographic" : "perspective";
+  const api = window.WatchCAD3D;
+  if (!api?.setProjection) {
+    toast("projection switching needs the 3D viewer", true);
+    return;
+  }
+  api.setProjection(mode);
+  const button = $("#btnProjection");
+  if (button) {
+    button.dataset.projection = mode;
+    button.textContent = mode === "orthographic" ? "Ortho" : "Persp";
+    button.setAttribute?.("aria-pressed", String(mode === "orthographic"));
+  }
+}
+
+function toggleWireframeMode() {
+  const api = window.WatchCAD3D;
+  if (!api?.setWireframe) {
+    toast("wireframe needs the 3D viewer", true);
+    return;
+  }
+  const next = !(api.getWireframe?.() ?? false);
+  api.setWireframe(next);
+  const button = $("#btnWireframe");
+  if (button) {
+    button.dataset.wireframe = next ? "on" : "off";
+    button.setAttribute?.("aria-pressed", String(next));
+    button.classList.toggle("on", next);
+  }
+}
+
+async function toggleFullscreen() {
+  const stage = document.querySelector(".stage");
+  if (!stage) return;
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen();
+    else await stage.requestFullscreen?.();
+  } catch {
+    toast("fullscreen is unavailable here", true);
+  }
+  try { setTimeout(ensureViewerSize, 80); } catch { /* no timers */ }
+}
+
+function screenshotView() {
+  const api = window.WatchCAD3D;
+  if (!api?.screenshot) {
+    toast("screenshots need the 3D viewer", true);
+    return;
+  }
+  const name = slug(STATE?.spec?.data?.meta?.name || "watchmaker-design");
+  const ok = api.screenshot(`${name}.png`);
+  toast(ok === false ? "screenshot failed" : "saved a PNG render", ok === false);
+}
+
+
+
 function metric(value, digits = 2) {
   if (value === null || value === undefined || value === "") return "—";
   return typeof value === "number" ? fmt(value, digits) : String(value);
@@ -2212,7 +2778,6 @@ function handleChatEvent(event) {
     if (!AGENT.events.some((known) => known.seq && known.seq === item.seq)) {
       AGENT.events.push(item);
     }
-    renderAgentTimeline();
     return;
   }
   if (event.type === "error") {
@@ -2744,7 +3309,6 @@ function handleAgentEvent(event) {
     if (!AGENT.events.some((known) => known.seq && known.seq === item.seq)) {
       AGENT.events.push(item);
     }
-    renderAgentTimeline();
     renderAgentStatus();
     return;
   }
@@ -2787,9 +3351,7 @@ function formatAgentValue(value) {
 function renderAgent() {
   renderSessionChip();
   renderAgentStatus();
-  renderAgentTimeline();
-  renderAgentDiff();
-  renderAgentVariants();
+  renderDesignVariations();
   renderApproval();
 }
 
@@ -2824,82 +3386,6 @@ function renderAgentStatus() {
   ];
   node.className = `agent-status ${kind}`;
   node.innerHTML = bits.join(`<span class="sep">·</span>`);
-}
-
-function renderAgentTimeline() {
-  const holder = $("#agentTimeline");
-  if (!holder) return;
-  const events = AGENT.events || [];
-  holder.innerHTML = events.length
-    ? events.map((event) => {
-        const status = String(event.status || "done");
-        const iteration = Number(event.iteration || 0);
-        const data = event.data || {};
-        const detail = event.detail ? `<p>${esc(event.detail)}</p>` : "";
-        let extra = "";
-        if (data.arguments && Object.keys(data.arguments).length) {
-          extra = `<div class="tl-data">${esc(shortJson(data.arguments))}</div>`;
-        } else if (data.path) {
-          extra = `<div class="tl-data">${esc(data.path)} = ${esc(formatAgentValue(data.value))}</div>`;
-        } else if (data.changes) {
-          extra = `<div class="tl-data">${esc(shortJson(data.changes))}</div>`;
-        }
-        return `<details class="tl ${esc(status)}" ${status === "error" || status === "warning" ? "open" : ""}>
-          <summary><span class="tl-dot"></span><b>${esc(event.title || event.kind)}</b>
-          <span class="tl-kind">${esc(event.kind || "")}</span>
-          ${iteration ? `<em class="tl-iter">iteration ${iteration}</em>` : ""}</summary>
-          ${detail}${extra}</details>`;
-      }).join("")
-    : `<div class="empty-note">No run yet. Ask the agent to design, inspect, explain or repair.</div>`;
-  const iterations = Math.max(0, ...events.map((event) => Number(event.iteration || 0)));
-  const label = $("#agentIterations");
-  if (label) label.textContent = iterations ? `${iterations} iteration${iterations === 1 ? "" : "s"}` : "";
-}
-
-function shortJson(value, limit = 240) {
-  let text;
-  try { text = JSON.stringify(value); } catch { text = String(value); }
-  text = String(text ?? "");
-  return text.length > limit ? `${text.slice(0, limit)}…` : text;
-}
-
-function renderAgentDiff() {
-  const holder = $("#agentDiff");
-  if (!holder) return;
-  const changes = AGENT.changes || [];
-  const count = $("#agentChangeCount");
-  if (count) count.textContent = changes.length ? String(changes.length) : "";
-  holder.innerHTML = changes.length
-    ? changes.map((change) => `<div class="diff-row">
-        <span class="diff-path">${esc(change.path)}</span>
-        <span class="diff-from">${esc(formatAgentValue(change.from))}</span>
-        <span class="diff-arrow">→</span>
-        <span class="diff-to">${esc(formatAgentValue(change.to))}</span>
-      </div>`).join("")
-    : `<div class="empty-note">No verified change in this run.</div>`;
-}
-
-function renderAgentVariants() {
-  renderDesignVariations();
-  const box = $("#agentVariantsBox");
-  const holder = $("#agentVariants");
-  if (!box || !holder) return;
-  const variants = AGENT.variants || [];
-  box.hidden = !variants.length;
-  const count = $("#agentVariantCount");
-  if (count) count.textContent = variants.length ? String(variants.length) : "";
-  holder.innerHTML = variants.map((variant, index) => {
-    const changes = variant.changes || [];
-    const after = variant.verification || {};
-    return `<div class="variant">
-      <div class="variant-head"><b>${esc(variant.label || `Alternative ${index + 1}`)}</b>
-        <button class="btn small" data-variant="${index}">Apply</button></div>
-      <p>${esc(variant.rationale || "")}</p>
-      <div class="chips">${changes.map((change) =>
-        `<span>${esc(change.path)} → ${esc(formatAgentValue(change.to))}</span>`).join("")}</div>
-      <div class="variant-meta">${Number(after.fail || 0)} failing · checksum ${esc(String(variant.checksum || "").slice(0, 8))}</div>
-    </div>`;
-  }).join("");
 }
 
 function renderApproval() {
@@ -3237,8 +3723,14 @@ function renderField(field, spec, provenance, locks) {
   const vanilla = ["meta.version", "meta.created_at"].includes(path);
   const isComp = path === "movement.complications";
 
-  const name = path.split(".").slice(-1)[0].replaceAll("_", " ");
-  const unit = field.unit ? `<span class="unit">${esc(field.unit)}</span>` : "";
+  const rawName = path.split(".").slice(-1)[0].replaceAll("_", " ");
+  const unitText = field.unit ? String(field.unit) : "";
+  // Field names frequently already carry their unit ("diameter_mm"). Avoid the
+  // "Diameter Mm Mm" duplication by trimming the unit before re-appending it.
+  const name = unitText && rawName.toLowerCase().endsWith(unitText.toLowerCase())
+    ? rawName.slice(0, rawName.length - unitText.length).trim()
+    : rawName;
+  const unit = unitText ? `<span class="unit">${esc(unitText)}</span>` : "";
   const prov = `<span class="prov ${esc(tag)}" title="${esc(note || "no provenance note")}">${esc(tag)}</span>`;
   const lock = vanilla ? "" :
     `<button class="lockbtn ${locked ? "locked" : ""}" data-lock="${esc(path)}"
@@ -3729,6 +4221,569 @@ function renderVerificationDock() {
     <div class="verification-grid">${rows || `<div class="empty-note">No verification checks are available.</div>`}</div>`;
 }
 
+/* ------------------------------------------------------- references */
+const REFERENCE_VIEW_FALLBACK = ["front", "rear", "left", "right", "top",
+  "bottom", "perspective", "close_up", "macro", "section", "other"];
+const REFERENCE_PROJECTION_FALLBACK = ["orthographic", "perspective", "unknown"];
+const REFERENCE_KIND_FALLBACK = ["image", "technical_drawing", "dimensioned_pdf",
+  "3d_scan", "reference_render", "measurement_sheet", "other"];
+const MEASUREMENT_STATUS_FALLBACK = ["measured", "image_extracted", "documented",
+  "inferred", "assumed", "unknown"];
+const MEASUREMENT_PROVENANCE_FALLBACK = ["direct_measurement", "calibrated_image",
+  "manufacturer_document", "geometric_inference", "default_assumption", "unknown"];
+
+function referenceLabel(value) {
+  return String(value ?? "").replaceAll("_", " ")
+    .replace(/\b[a-z]/g, (letter) => letter.toUpperCase());
+}
+
+function referenceOptions(values, current, labels = null) {
+  return (values && values.length ? values : [])
+    .map((value) => {
+      const label = labels?.[value] || referenceLabel(value);
+      return `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(label)}</option>`;
+    })
+    .join("");
+}
+
+const PROVENANCE_LABELS = {
+  direct_measurement: "Direct",
+  calibrated_image: "Calibrated image",
+  manufacturer_document: "Document",
+  geometric_inference: "Inference",
+  default_assumption: "Assumption",
+  unknown: "Unknown",
+};
+
+function referenceAssetUrl(id) {
+  return withSession(`/api/references/asset?id=${encodeURIComponent(id)}`);
+}
+
+function populateMeasurementTargets() {
+  const list = $("#measurementTargets");
+  if (list && SCHEMA?.groups && list.dataset.populated !== "1") {
+    const options = [];
+    for (const fields of Object.values(SCHEMA.groups || {})) {
+      for (const field of fields || []) {
+        if (field.kind === "num" && field.unit === "mm" && field.path) {
+          options.push(`<option value="${esc(field.path)}">${esc(field.path)}</option>`);
+        }
+      }
+    }
+    list.innerHTML = options.join("");
+    list.dataset.populated = "1";
+  }
+  const components = $("#referenceComponents");
+  if (components && components.dataset.populated !== "1" && TREE.components.length) {
+    components.innerHTML = TREE.components
+      .map((component) => `<option value="${esc(component.id)}">${esc(component.label || component.id)}</option>`)
+      .join("");
+    components.dataset.populated = "1";
+  }
+}
+
+function renderReferences() {
+  populateMeasurementTargets();
+  const count = $("#referenceCount");
+  if (count) count.textContent = REFERENCE.items.length ? String(REFERENCE.items.length) : "";
+  renderReferenceList();
+  renderReferenceDetail();
+}
+
+function renderReferenceList() {
+  const holder = $("#referenceList");
+  if (!holder) return;
+  if (REFERENCE.loading && !REFERENCE.items.length) {
+    holder.innerHTML = `<div class="empty-note">Loading references…</div>`;
+    return;
+  }
+  if (REFERENCE.error && !REFERENCE.items.length) {
+    holder.innerHTML = `<div class="empty-note ref-error">${esc(REFERENCE.error)}</div>`;
+    return;
+  }
+  if (!REFERENCE.items.length) {
+    holder.innerHTML = `<div class="ref-empty"><b>No references yet</b>
+      <span>Add a photograph, scan or dimensioned drawing to begin the evidence record.</span></div>`;
+    return;
+  }
+  holder.innerHTML = REFERENCE.items.map((reference) => {
+    const selected = reference.id === REFERENCE.selected;
+    const measurements = (reference.measurement_ids || []).length;
+    const thumb = reference.asset_id
+      ? `<img class="ref-thumb" src="${esc(referenceAssetUrl(reference.id))}" alt="" loading="lazy">`
+      : `<span class="ref-thumb ref-thumb-empty">no raster</span>`;
+    return `<button type="button" class="ref-item${selected ? " active" : ""}"
+        data-reference-open="${esc(reference.id)}" aria-pressed="${selected}">
+      ${thumb}
+      <span class="ref-item-copy">
+        <b>${esc(reference.title || "Untitled reference")}</b>
+        <small>${esc(referenceLabel(reference.view))} · ${esc(referenceLabel(reference.projection))}</small>
+        <small>${esc(referenceLabel(reference.kind))} · ${measurements} measurement${measurements === 1 ? "" : "s"}</small>
+      </span>
+      ${reference.is_orthographic ? `<span class="ref-tag">ortho</span>` : ""}
+    </button>`;
+  }).join("");
+}
+
+function measurementInterval(item) {
+  if (Array.isArray(item.interval) && item.interval.length === 2) return item.interval;
+  const value = item.value === null || item.value === undefined || item.value === ""
+    ? NaN : Number(item.value);
+  if (!Number.isFinite(value)) return null;
+  const uncertainty = item.uncertainty || {};
+  const plus = uncertainty.plus_minus_mm === null || uncertainty.plus_minus_mm === undefined
+    ? NaN : Math.abs(Number(uncertainty.plus_minus_mm));
+  if (Number.isFinite(plus)) return [value - plus, value + plus];
+  const rawLower = uncertainty.lower_mm;
+  const rawUpper = uncertainty.upper_mm;
+  const lower = rawLower === null || rawLower === undefined ? NaN : Number(rawLower);
+  const upper = rawUpper === null || rawUpper === undefined ? NaN : Number(rawUpper);
+  if (Number.isFinite(lower) && Number.isFinite(upper)) return [value + lower, value + upper];
+  return null;
+}
+
+function referenceMeasurementRow(item) {
+  const interval = measurementInterval(item);
+  const proposal = REFERENCE.proposals[item.id] || {};
+  const value = item.value === null || item.value === undefined
+    ? "unknown" : `${metric(item.value, 3)} ${esc(item.unit || "mm")}`;
+  const uncertainty = interval
+    ? `[${metric(interval[0], 3)}, ${metric(interval[1], 3)}] mm` : "—";
+  const eligible = proposal.eligible_for_spec_review
+    ? `<span class="ref-flag good">review eligible</span>`
+    : `<span class="ref-flag">review only</span>`;
+  return `<div class="ref-measure">
+    <div class="ref-measure-head">
+      <b>${esc(item.target || "untyped target")}</b>
+      <span class="ref-status ${esc(item.status || "")}">${esc(referenceLabel(item.status))}</span>
+    </div>
+    <div class="ref-measure-grid">
+      <span>Value</span><b>${value}</b>
+      <span>Interval</span><b>${uncertainty}</b>
+      <span>Confidence</span><b>${metric((item.confidence || 0) * 100, 0)}%</b>
+      <span>Provenance</span><b>${esc(item.provenance?.class || "—")}</b>
+      <span>Method</span><b>${esc(item.method || "—")}</b>
+    </div>
+    <div class="ref-measure-foot">${eligible}
+      <span>${esc(proposal.reason || item.note || "Review before applying.")}</span></div>
+  </div>`;
+}
+
+function renderReferenceCompare() {
+  const report = REFERENCE.compare;
+  if (REFERENCE.busy === "compare") {
+    return `<div class="empty-note">Comparing the reference silhouette with the current solved mesh…</div>`;
+  }
+  if (!report) {
+    return `<div class="empty-note">No comparison yet. The report is a read-only diagnostic and never mutates the spec.</div>`;
+  }
+  const silhouette = report.silhouette || {};
+  const residuals = report.measurements || {};
+  const rows = (residuals.rows || []).map((row) => `<tr>
+      <td>${esc(row.target || "—")}</td>
+      <td>${row.value === null || row.value === undefined ? "unknown" : `${metric(row.value, 3)} mm`}</td>
+      <td>${row.current === null || row.current === undefined ? "—" : `${metric(row.current, 3)} mm`}</td>
+      <td>${row.deviation === null || row.deviation === undefined ? "—" : `${metric(row.deviation * 100, 2)}%`}</td>
+      <td>${row.eligible_for_spec_review ? "eligible" : esc(row.reason || "not eligible")}</td>
+    </tr>`).join("");
+  const currentChecksum = STATE?.spec?.data?.derived?.checksum || "";
+  const stale = Boolean(report.checksum && currentChecksum
+    && report.checksum !== currentChecksum);
+  const scale = report.scale
+    ? `<p class="ref-note"><b>Scale advisory:</b> ${metric(report.scale.scale_mm_per_px, 5)} mm/px ·
+        reference span ${metric(report.scale.reference_span_px, 1)} px ≈
+        ${metric(report.scale.reference_span_mm_advisory, 2)} mm ·
+        ${report.scale.linear_scale_valid ? "linear scale valid" : "approximate only"}.
+        ${esc(report.scale.note || "")}</p>`
+    : "";
+  return `<div class="ref-compare ${report.engineering_valid ? "valid" : "advisory"}">
+    <div class="ref-compare-head">
+      <b>${report.engineering_valid ? "Engineering-valid orthographic comparison" : "Advisory comparison — not an engineering measurement"}</b>
+      <span class="provenance">${esc(report.projection || "unknown")} · ${esc(report.view || "view")}</span>
+      ${stale ? `<span class="ref-flag">design changed — rerun comparison</span>` : ""}
+    </div>
+    <div class="ref-stats">
+      <div><b>${metric((silhouette.edge_iou || 0) * 100, 1)}%</b><span>edge IoU</span></div>
+      <div><b>${metric((silhouette.model_boundary_coverage || 0) * 100, 1)}%</b><span>model covered</span></div>
+      <div><b>${metric((silhouette.reference_edge_coverage || 0) * 100, 1)}%</b><span>reference covered</span></div>
+      <div><b>${metric(report.diagnostic_score, 3)}</b><span>diagnostic</span></div>
+    </div>
+    ${scale}
+    ${rows ? `<table class="ref-table"><thead><tr><th>Target</th><th>Measured</th><th>Current</th><th>Deviation</th><th>Review</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="empty-note">No measurements are attached to this session yet.</div>`}
+    <div class="ref-measure-foot">
+      <span class="ref-flag ${report.can_mutate_spec ? "good" : ""}">${report.can_mutate_spec ? "can apply" : "read-only"}</span>
+      <span>Mean eligible deviation ${residuals.mean_eligible_deviation === null || residuals.mean_eligible_deviation === undefined ? "—" : `${metric(residuals.mean_eligible_deviation * 100, 2)}%`} ·
+        ${residuals.eligible_count || 0} eligible · ${residuals.unknown_count || 0} unknown</span>
+    </div>
+    ${(report.limitations || []).length ? `<ul class="ref-limits">${report.limitations.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}
+  </div>`;
+}
+
+function renderReferenceDetail() {
+  const holder = $("#referenceDetail");
+  if (!holder) return;
+  if (!REFERENCE.selected) { holder.innerHTML = ""; return; }
+  if (REFERENCE.detailLoading && (!REFERENCE.detail || REFERENCE.detail.id !== REFERENCE.selected)) {
+    holder.innerHTML = `<div class="empty-note">Loading reference…</div>`;
+    return;
+  }
+  if (REFERENCE.detailError) {
+    holder.innerHTML = `<div class="empty-note ref-error">${esc(REFERENCE.detailError)}</div>`;
+    return;
+  }
+  const reference = REFERENCE.detail;
+  if (!reference || reference.id !== REFERENCE.selected) { holder.innerHTML = ""; return; }
+  const views = REFERENCE.views.length ? REFERENCE.views : REFERENCE_VIEW_FALLBACK;
+  const projections = REFERENCE.projections.length ? REFERENCE.projections : REFERENCE_PROJECTION_FALLBACK;
+  const kinds = REFERENCE.kinds.length ? REFERENCE.kinds : REFERENCE_KIND_FALLBACK;
+  const calibrations = reference.calibrations || [];
+  const measurements = reference.measurements || [];
+  const preview = reference.asset_id
+    ? `<img class="ref-preview-img" src="${esc(referenceAssetUrl(reference.id))}" alt="Reference ${esc(reference.title || "")}">`
+    : `<div class="ref-preview-empty">No raster attached to this record.</div>`;
+  const calibrationRows = calibrations.map((item) => `<div class="ref-cal">
+      <div class="ref-cal-head"><b>${esc(item.type || "calibration")}</b>
+        <span class="ref-flag ${item.linear_scale_valid ? "good" : ""}">${item.linear_scale_valid ? "linear" : "approximate"}</span></div>
+      <div class="ref-measure-grid">
+        <span>Scale</span><b>${metric(item.scale_mm_per_px, 6)} mm/px</b>
+        <span>Confidence</span><b>${metric((item.confidence || 0) * 100, 0)}%</b>
+        <span>Projection</span><b>${esc(referenceLabel(item.projection || reference.projection))}</b>
+        <span>Method</span><b>${esc(item.method || "—")}</b>
+      </div>
+      ${item.notes ? `<p class="ref-note">${esc(item.notes)}</p>` : ""}
+    </div>`).join("");
+  holder.innerHTML = `
+    <div class="ref-preview">
+      ${preview}
+      <div class="ref-preview-meta">
+        <span class="provenance ${reference.is_orthographic ? "verified" : "estimated"}">${reference.is_orthographic ? "orthographic" : "not orthographic"}</span>
+        <span>Engineering confidence <b>${metric((reference.engineering_confidence || 0) * 100, 0)}%</b></span>
+        <span>${measurements.length} measurement${measurements.length === 1 ? "" : "s"} · ${calibrations.length} calibration${calibrations.length === 1 ? "" : "s"}</span>
+      </div>
+    </div>
+
+    <form class="ref-form" data-reference-form="meta" data-reference-id="${esc(reference.id)}">
+      <label class="ref-field wide">Title <input name="title" value="${esc(reference.title || "")}"></label>
+      <label class="ref-field">View <select name="view">${referenceOptions(views, reference.view)}</select></label>
+      <label class="ref-field">Projection <select name="projection">${referenceOptions(projections, reference.projection)}</select></label>
+      <label class="ref-field">Kind <select name="kind">${referenceOptions(kinds, reference.kind)}</select></label>
+      <label class="ref-field wide">Components <input name="components" list="referenceComponents" value="${esc((reference.components || []).join(", "))}" placeholder="case, crown, hands"></label>
+      <div class="ref-form-actions">
+        <button class="btn small primary" type="submit">Save metadata</button>
+        <button class="btn small danger" type="button" data-reference-delete="${esc(reference.id)}">Delete record</button>
+      </div>
+    </form>
+
+    <section class="ref-section">
+      <div class="ref-section-head"><h3>Scale calibration</h3><span>${calibrations.length} stored</span></div>
+      <p class="ref-note">A known span (for example the case diameter) over its pixel span. Perspective and unknown projections are stored as approximate and never promoted to orthographic metrology.</p>
+      <form class="ref-form" data-reference-form="calibrate" data-reference-id="${esc(reference.id)}">
+        <label class="ref-field">Known length <input name="known_length_mm" type="number" step="0.01" min="0" placeholder="42"></label>
+        <label class="ref-field">Pixel span <input name="pixel_length" type="number" step="0.1" min="0" placeholder="820"></label>
+        <label class="ref-field">Known ± mm <input name="known_uncertainty_mm" type="number" step="0.01" min="0" value="0"></label>
+        <label class="ref-field">Pixel ± px <input name="pixel_uncertainty_px" type="number" step="0.1" min="0" value="0.5"></label>
+        <div class="ref-form-actions"><button class="btn small" type="submit">Record calibration</button></div>
+      </form>
+      <div class="ref-cal-list">${calibrationRows || `<div class="empty-note">No calibration recorded.</div>`}</div>
+    </section>
+
+    <section class="ref-section">
+      <div class="ref-section-head"><h3>Measurements</h3><span>${measurements.length}</span></div>
+      <p class="ref-note">Target a canonical millimetre field such as <code>case.diameter_mm</code>. Image-extracted and assumed values stay review-only; they never apply automatically.</p>
+      <form class="ref-form" data-reference-form="measure" data-reference-id="${esc(reference.id)}">
+        <label class="ref-field wide">Target <input name="target" list="measurementTargets" placeholder="case.diameter_mm" required></label>
+        <label class="ref-field">Value <input name="value" type="number" step="0.001"></label>
+        <label class="ref-field">Status <select name="status">${referenceOptions(MEASUREMENT_STATUS_FALLBACK, "measured")}</select></label>
+        <label class="ref-field">± mm <input name="plus_minus_mm" type="number" step="0.001" min="0"></label>
+        <label class="ref-field">Confidence <input name="confidence" type="number" step="0.01" min="0" max="1" value="0.8" title="Declared confidence, 0–1; evidence caps are enforced by the backend"></label>
+        <label class="ref-field">Provenance <select name="provenance">${referenceOptions(MEASUREMENT_PROVENANCE_FALLBACK, "direct_measurement", PROVENANCE_LABELS)}</select></label>
+        <label class="ref-field">Component <input name="component" list="referenceComponents" placeholder="case"></label>
+        <label class="ref-field wide">Note <input name="note" placeholder="optional provenance note"></label>
+        <div class="ref-form-actions"><button class="btn small" type="submit">Record measurement</button></div>
+      </form>
+      <div class="ref-measure-list">${measurements.map(referenceMeasurementRow).join("") || `<div class="empty-note">No measurements recorded.</div>`}</div>
+    </section>
+
+    <section class="ref-section">
+      <div class="ref-section-head"><h3>Model comparison</h3><span>read-only</span></div>
+      <p class="ref-note">Projects the solved mesh and the reference silhouette into the same view. Bounding-box normalisation and a single mirror are the only alignment; treat the result as a discrepancy review, not metrology.</p>
+      <div class="ref-form-actions">
+        <button class="btn small primary" type="button" data-reference-compare="${esc(reference.id)}"
+          ${REFERENCE.busy === "compare" ? "disabled" : ""}>${REFERENCE.busy === "compare" ? "Comparing…" : "Compare to current model"}</button>
+      </div>
+      <div class="ref-compare-holder">${renderReferenceCompare()}</div>
+    </section>`;
+}
+
+async function loadReferences(force = false) {
+  if (REFERENCE.loading) return;
+  if (REFERENCE.loaded && !force) { renderReferences(); return; }
+  REFERENCE.loading = true;
+  REFERENCE.error = "";
+  renderReferences();
+  try {
+    const data = await api(withSession("/api/references"));
+    REFERENCE.items = data.references || [];
+    REFERENCE.views = data.views || [];
+    REFERENCE.projections = data.projections || [];
+    REFERENCE.kinds = data.kinds || [];
+    REFERENCE.loaded = true;
+    if (!REFERENCE.items.some((item) => item.id === REFERENCE.selected)) {
+      REFERENCE.selected = REFERENCE.items[0]?.id || "";
+      REFERENCE.detail = null;
+      REFERENCE.proposals = {};
+    }
+  } catch (error) {
+    REFERENCE.error = error.message;
+  } finally {
+    REFERENCE.loading = false;
+  }
+  renderReferences();
+  if (REFERENCE.selected) await openReference(REFERENCE.selected);
+}
+
+async function openReference(id) {
+  if (!id) return;
+  REFERENCE.selected = id;
+  REFERENCE.detailLoading = true;
+  REFERENCE.detailError = "";
+  REFERENCE.compare = null;
+  REFERENCE.proposals = {};
+  renderReferences();
+  try {
+    const [data, evidence] = await Promise.all([
+      api(withSession(`/api/references/detail?id=${encodeURIComponent(id)}`)),
+      api(withSession(`/api/measurements?reference_id=${encodeURIComponent(id)}`))
+        .catch(() => ({ proposals: [] })),
+    ]);
+    if (REFERENCE.selected === id) {
+      REFERENCE.detail = data;
+      REFERENCE.proposals = Object.fromEntries(
+        (evidence?.proposals || []).map((item) => [item.measurement_id, item]));
+    }
+  } catch (error) {
+    if (REFERENCE.selected === id) REFERENCE.detailError = error.message;
+  } finally {
+    if (REFERENCE.selected === id) REFERENCE.detailLoading = false;
+    renderReferences();
+  }
+}
+
+async function refreshReference(id) {
+  try {
+    const list = await api(withSession("/api/references"));
+    REFERENCE.items = list.references || [];
+    REFERENCE.views = list.views || REFERENCE.views;
+    REFERENCE.projections = list.projections || REFERENCE.projections;
+    REFERENCE.kinds = list.kinds || REFERENCE.kinds;
+    REFERENCE.loaded = true;
+    const [detail, evidence] = await Promise.all([
+      api(withSession(`/api/references/detail?id=${encodeURIComponent(id)}`)),
+      api(withSession(`/api/measurements?reference_id=${encodeURIComponent(id)}`))
+        .catch(() => ({ proposals: [] })),
+    ]);
+    REFERENCE.detail = detail;
+    REFERENCE.proposals = Object.fromEntries(
+      (evidence?.proposals || []).map((item) => [item.measurement_id, item]));
+    REFERENCE.detailError = "";
+    REFERENCE.selected = id;
+  } catch (error) {
+    REFERENCE.detailError = error.message;
+  }
+  renderReferences();
+}
+
+function ensureReferences() {
+  renderReferences();
+  if (!document.body) return;
+  if (!REFERENCE.loaded && !REFERENCE.loading) loadReferences();
+}
+
+function referenceFormValues(form) {
+  const values = {};
+  for (const field of form.querySelectorAll("input[name], select[name], textarea[name]")) {
+    values[field.name] = field.value;
+  }
+  return values;
+}
+
+function uploadReferenceFile(file) {
+  if (!file) return;
+  if (typeof FileReader !== "function") { toast("this browser cannot read local files", true); return; }
+  if (file.size > 3 * 1024 * 1024) { toast("reference must be under 3 MB", true); return; }
+  const reader = new FileReader();
+  reader.onerror = () => toast("could not read that file", true);
+  reader.onload = async () => {
+    REFERENCE.busy = "upload";
+    try {
+      const payload = await api("/api/references", {
+        title: String(file.name || "reference").replace(/\.[^.]+$/, ""),
+        asset: String(reader.result || ""),
+        filename: file.name,
+        view: "perspective",
+        projection: "unknown",
+        kind: "image",
+      });
+      const id = payload.reference?.id || "";
+      REFERENCE.selected = id;
+      REFERENCE.loaded = false;
+      toast("reference attached — type its view and projection");
+      await loadReferences(true);
+    } catch (error) {
+      toast(`reference upload failed: ${error.message}`, true);
+    } finally {
+      REFERENCE.busy = "";
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
+async function onReferenceSubmit(event) {
+  const form = event.target.closest("[data-reference-form]");
+  if (!form) return;
+  event.preventDefault();
+  const mode = form.dataset.referenceForm;
+  const id = form.dataset.referenceId;
+  const values = referenceFormValues(form);
+  const reference = REFERENCE.detail;
+  if (!id || !reference || reference.id !== id) return;
+  if (REFERENCE.busy) return;
+  try {
+    if (mode === "meta") {
+      REFERENCE.busy = "meta";
+      const components = String(values.components || "")
+        .split(",").map((item) => item.trim()).filter(Boolean);
+      await api("/api/references/update", {
+        id,
+        patch: {
+          title: values.title || "Untitled reference",
+          view: values.view,
+          projection: values.projection,
+          kind: values.kind,
+          components,
+        },
+      });
+      toast("reference metadata saved");
+    } else if (mode === "calibrate") {
+      const known = Number(values.known_length_mm);
+      const pixels = Number(values.pixel_length);
+      if (!(known > 0) || !(pixels > 0)) {
+        toast("enter a positive known length and pixel span", true);
+        return;
+      }
+      REFERENCE.busy = "calibrate";
+      await api("/api/calibrations/scale", {
+        reference_id: id,
+        projection: reference.projection,
+        view: reference.view,
+        known_length_mm: known,
+        pixel_length: pixels,
+        known_uncertainty_mm: Number(values.known_uncertainty_mm || 0),
+        pixel_uncertainty_px: Number(values.pixel_uncertainty_px || 0.5),
+      });
+      toast("calibration recorded");
+    } else if (mode === "measure") {
+      if (!String(values.target || "").trim()) { toast("a target field is required", true); return; }
+      const raw = String(values.value ?? "").trim();
+      const value = raw === "" ? null : Number(raw);
+      if (value !== null && !Number.isFinite(value)) { toast("measurement value must be numeric", true); return; }
+      const plusRaw = String(values.plus_minus_mm ?? "").trim();
+      const plus = plusRaw === "" ? null : Math.abs(Number(plusRaw));
+      if (plus !== null && !Number.isFinite(plus)) { toast("uncertainty must be numeric", true); return; }
+      if (["image_extracted", "inferred"].includes(values.status) && plus === null) {
+        toast("image-extracted and inferred evidence require an uncertainty interval", true);
+        return;
+      }
+      const uncertainty = plus === null ? undefined : {
+        lower_mm: -plus, upper_mm: plus, plus_minus_mm: plus, coverage: "declared",
+      };
+      const confidence = Number(values.confidence);
+      if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+        toast("confidence must be between 0 and 1", true);
+        return;
+      }
+      REFERENCE.busy = "measure";
+      const result = await api("/api/measurements/manual", {
+        target: String(values.target).trim(),
+        value,
+        status: values.status,
+        reference_id: id,
+        component: values.component || "",
+        confidence,
+        uncertainty,
+        provenance: values.provenance ? { class: values.provenance } : undefined,
+        note: values.note || "",
+        method: "reference workbench entry",
+      });
+      const proposal = result.spec_proposal;
+      toast(proposal?.requires_human_review
+        ? `measurement recorded · ${proposal.eligible_for_spec_review ? "eligible for spec review" : "review-only"}`
+        : "measurement recorded");
+    }
+    await refreshReference(id);
+  } catch (error) {
+    toast(`${mode} failed: ${error.message}`, true);
+  } finally {
+    REFERENCE.busy = "";
+    renderReferenceDetail();
+  }
+}
+
+async function compareReferenceToModel(id) {
+  if (!id || REFERENCE.busy) return;
+  const reference = REFERENCE.detail;
+  REFERENCE.busy = "compare";
+  REFERENCE.compare = null;
+  renderReferenceDetail();
+  try {
+    const calibration = (reference?.calibrations || []).slice(-1)[0];
+    const data = await api("/api/reconstruction/compare", {
+      reference_id: id,
+      view: reference?.view || "",
+      component: "",
+      calibration_id: calibration?.id || undefined,
+    });
+    REFERENCE.compare = data.report || null;
+    toast("comparison complete — advisory diagnostic only");
+  } catch (error) {
+    toast(`comparison failed: ${error.message}`, true);
+  } finally {
+    REFERENCE.busy = "";
+    renderReferenceDetail();
+  }
+}
+
+async function deleteReferenceRecord(id) {
+  if (!id) return;
+  const question = "Delete this reference record? Stored calibrations and measurements remain in the session.";
+  if (typeof confirm === "function" && !confirm(question)) return;
+  try {
+    await api("/api/references/delete", { id });
+    REFERENCE.items = REFERENCE.items.filter((item) => item.id !== id);
+    if (REFERENCE.selected === id) {
+      REFERENCE.selected = REFERENCE.items[0]?.id || "";
+      REFERENCE.detail = null;
+      REFERENCE.compare = null;
+      REFERENCE.proposals = {};
+    }
+    toast("reference record deleted");
+    if (REFERENCE.selected) await openReference(REFERENCE.selected);
+    else renderReferences();
+  } catch (error) {
+    toast(`delete failed: ${error.message}`, true);
+  }
+}
+
+function onReferenceClick(event) {
+  const open = event.target.closest("[data-reference-open]");
+  if (open) { openReference(open.dataset.referenceOpen); return; }
+  const remove = event.target.closest("[data-reference-delete]");
+  if (remove) { deleteReferenceRecord(remove.dataset.referenceDelete); return; }
+  const compare = event.target.closest("[data-reference-compare]");
+  if (compare) { compareReferenceToModel(compare.dataset.referenceCompare); return; }
+}
+
 function formatVersionTime(stamp) {
   const value = Number(stamp);
   if (!Number.isFinite(value) || !value) return "—";
@@ -3867,6 +4922,7 @@ async function setComponentFocus(detail) {
   setPartHighlight(component ? partsForComponent(component) : []);
   renderFocusChip();
   renderComponentTree();
+  renderInspector();
   if (!CRITIC.focus) {
     CRITIC.context = null;
     CRITIC.report = null;
@@ -3895,6 +4951,7 @@ async function refreshCritic() {
   } finally {
     CRITIC.loading = false;
     renderCritic();
+    renderInspector();
   }
 }
 
@@ -4270,9 +5327,9 @@ function onGlobalKeydown(event) {
     search?.focus?.();
     return;
   }
-  if (key === "1" || key === "2" || key === "3") {
+  if (key === "1" || key === "2" || key === "3" || key === "4") {
     event.preventDefault();
-    setWorkspace(["design", "engineering", "optimise"][Number(key) - 1]);
+    setWorkspace(["design", "engineering", "optimise", "mydesigns"][Number(key) - 1]);
     return;
   }
   if (key.toLowerCase() === "h") {
@@ -4297,6 +5354,39 @@ function onGlobalClick(event) {
   // [data-workspace] match would hijack every click in the document.
   const workspace = event.target.closest("button[data-workspace]");
   if (workspace) { setWorkspace(workspace.dataset.workspace); return; }
+
+  if (event.target.closest("#btnAiToggle")) { toggleAiDrawer(); return; }
+  if (event.target.closest("#btnAiClose")) { toggleAiDrawer(false); return; }
+
+  const projection = event.target.closest("[data-projection]");
+  if (projection) {
+    setProjectionMode(projection.dataset.projection === "orthographic"
+      ? "perspective" : "orthographic");
+    return;
+  }
+  const wireframe = event.target.closest("[data-wireframe]");
+  if (wireframe) { toggleWireframeMode(); return; }
+  if (event.target.closest("[data-fullscreen]")) { toggleFullscreen(); return; }
+  if (event.target.closest("[data-screenshot]")) { screenshotView(); return; }
+
+  const createDesign = event.target.closest("[data-library-create]");
+  if (createDesign) { createDesignFromStarter(createDesign.dataset.libraryCreate); return; }
+  const briefDesign = event.target.closest("[data-library-brief]");
+  if (briefDesign) {
+    const starter = LIBRARY.starters.find((row) => row.id === briefDesign.dataset.libraryBrief);
+    if (starter?.prompt) { setWorkspace("design"); toggleAiDrawer(true); sendChat(starter.prompt); }
+    return;
+  }
+  const openDesign = event.target.closest("[data-library-open]");
+  if (openDesign) { openDesignById(openDesign.dataset.libraryOpen); return; }
+  const duplicateDesign = event.target.closest("[data-library-duplicate]");
+  if (duplicateDesign) { duplicateDesignById(duplicateDesign.dataset.libraryDuplicate); return; }
+  const renameDesign = event.target.closest("[data-library-rename]");
+  if (renameDesign) { renameDesignById(renameDesign.dataset.libraryRename); return; }
+  const exportDesign = event.target.closest("[data-library-export]");
+  if (exportDesign) { exportDesignById(exportDesign.dataset.libraryExport); return; }
+  const deleteDesign = event.target.closest("[data-library-delete]");
+  if (deleteDesign) { deleteDesignById(deleteDesign.dataset.libraryDelete); return; }
 
   const tool = event.target.closest("[data-tool]");
   if (tool) {
@@ -4522,6 +5612,7 @@ function switchTab(name) {
   $$(".tab-panel").forEach((panel) =>
     panel.classList.toggle("active", panel.id === `tab-${name}`));
   if (name === "critic" && !CRITIC.report && !CRITIC.loading) refreshCritic();
+  if (name === "references") ensureReferences();
   if (name === "movement" && !MOVEMENT.catalog) loadMovementCatalog();
 }
 
@@ -5063,13 +6154,24 @@ function renderGroupToggles(tree) {
 function setViewFromHash() {
   if (!window.location) return;
   const name = String(window.location.hash || "").replace("#", "").toLowerCase();
-  if (["three", "dial", "crown", "gears", "layers"].includes(name)) setView(name);
+  if (["three", "dial", "crown", "gears", "layers",
+    "front", "rear", "left", "right", "top", "bottom"].includes(name)) setView(name);
 }
 
 function setView(name) {
   V.isolate = null;
-  if (name === "dial") {
+  if (name === "dial" || name === "front") {
     V.yaw = -Math.PI / 2; V.pitch = 1.535;
+  } else if (name === "rear") {
+    V.yaw = -Math.PI / 2; V.pitch = -1.45;
+  } else if (name === "left") {
+    V.yaw = Math.PI; V.pitch = 0.001;
+  } else if (name === "right") {
+    V.yaw = 0; V.pitch = 0.001;
+  } else if (name === "top") {
+    V.yaw = Math.PI / 2; V.pitch = 0.001;
+  } else if (name === "bottom") {
+    V.yaw = -Math.PI / 2; V.pitch = 0.001;
   } else if (name === "crown") {
     V.yaw = 0; V.pitch = 0.16;
   } else if (name === "gears") {

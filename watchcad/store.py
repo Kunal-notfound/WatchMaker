@@ -501,6 +501,41 @@ class ConversationStore:
         item["spec"] = _loads(item.get("spec"), {})
         return item
 
+    def list_designs(self, limit: int = 120) -> list[dict]:
+        """Return persisted designs, newest first, with their parsed spec."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT session_id,spec,checksum,revision,updated_at "
+                "FROM designs ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(500, int(limit or 120))),),
+            ).fetchall()
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["spec"] = _loads(item.get("spec"), {})
+            out.append(item)
+        return out
+
+    def rename_design(self, session_id: str, name: str) -> dict | None:
+        """Set ``meta.name`` on a persisted design without touching derived data."""
+        record = self.get_design(session_id)
+        if record is None:
+            return None
+        spec = record.get("spec") or {}
+        data = spec.get("data") if isinstance(spec, dict) else None
+        if not isinstance(data, dict):
+            return None
+        meta = data.setdefault("meta", {})
+        meta["name"] = str(name or "").strip() or meta.get("name") or "Untitled"
+        self.save_design(session_id, spec, checksum=record.get("checksum") or "",
+                         revision=int(record.get("revision") or 0))
+        return self.get_design(session_id)
+
+    def delete_design(self, session_id: str) -> bool:
+        with self._cursor() as cur:
+            cur.execute("DELETE FROM designs WHERE session_id=?", (session_id,))
+            return cur.rowcount > 0
+
     def design_refs(self, conversation_id: str, limit: int = 40) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
