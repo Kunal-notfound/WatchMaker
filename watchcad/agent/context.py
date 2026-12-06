@@ -227,10 +227,10 @@ class Session:
                 index=len(self.versions) + 1,
                 label=label,
                 kind=kind,
-                # Snapshot the solved spec so derived values keep their tags.
-                # Snapshotting the raw spec loses provenance for solved fields;
-                # restoring it then freezes them as user-owned values.
-                spec=_clean_spec(self.studio.solved),
+                # Keep derived values in the snapshot so an exact rollback can
+                # reinstall them without re-solving (which would increment
+                # meta.version and change the checksum).
+                spec=copy.deepcopy(self.studio.solved.to_dict()),
                 checksum=_checksum(self.studio),
                 summary=_summary(self.studio),
             )

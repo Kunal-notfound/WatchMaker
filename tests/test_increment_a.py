@@ -105,6 +105,7 @@ class ComponentResolutionTests(unittest.TestCase):
 class ScopedEditTests(unittest.TestCase):
     def test_focused_tool_refuses_an_out_of_scope_write(self):
         studio = Studio(_starter_spec())
+        original = studio.spec.get("case.diameter_mm")
         executor = ToolExecutor(studio=studio, focus="dial")
         result = executor.execute(ToolCall(
             name="update_spec",
@@ -112,7 +113,7 @@ class ScopedEditTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("Dial", result.error)
         self.assertIn("Case", result.error)
-        self.assertEqual(studio.spec.get("case.diameter_mm"), 42.0)
+        self.assertEqual(studio.spec.get("case.diameter_mm"), original)
 
     def test_focused_tool_accepts_and_commits_an_owned_write(self):
         studio = Studio(_starter_spec())
@@ -147,11 +148,12 @@ class ScopedEditTests(unittest.TestCase):
 
     def test_planner_filters_out_of_scope_patches_and_explains(self):
         studio = Studio(_starter_spec())
+        original = studio.spec.get("case.diameter_mm")
         session = Session("focus-planner", studio)
         result = run_agent(session, "make the case 44 mm", use_llm=False,
                            focus="dial")
         self.assertEqual(result.applied, 0)
-        self.assertEqual(studio.spec.get("case.diameter_mm"), 42.0)
+        self.assertEqual(studio.spec.get("case.diameter_mm"), original)
         joined = " ".join(result.state.notes + result.state.questions)
         self.assertIn("focus is Dial", joined)
         self.assertIn("case.diameter_mm", joined)
@@ -162,6 +164,7 @@ class ScopedEditTests(unittest.TestCase):
         store = ConversationStore(str(Path(tmp.name) / "focus.sqlite3"))
         self.addCleanup(store.close)
         studio = Studio(_starter_spec())
+        original = studio.spec.get("case.diameter_mm")
         session = Session("focus-chat", studio)
         conversation = store.create_conversation(
             title="Focus", design_session=session.session_id)
@@ -170,7 +173,7 @@ class ScopedEditTests(unittest.TestCase):
                              focus={"name": "dial", "role": "dial",
                                     "group": "Dial"})
         self.assertEqual(result.changes, [])
-        self.assertEqual(studio.spec.get("case.diameter_mm"), 42.0)
+        self.assertEqual(studio.spec.get("case.diameter_mm"), original)
         names = [call.get("name") for call in result.tool_calls]
         self.assertNotIn("apply_patch", names)
 
@@ -303,6 +306,8 @@ class CriticApiTests(unittest.TestCase):
         self.assertIn("unknown component", payload.get("error", ""))
 
     def test_agent_route_passes_the_component_focus(self):
+        _, state = self.request("/api/state")
+        original = state["spec"]["data"]["case"]["diameter_mm"]
         status, payload = self.request("/api/agent/run", {
             "prompt": "make the case 44 mm",
             "mode": "autonomous",
@@ -312,7 +317,7 @@ class CriticApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(payload.get("applied"), 0)
         case_diameter = payload["snapshot"]["spec"]["data"]["case"]["diameter_mm"]
-        self.assertEqual(case_diameter, 42.0)
+        self.assertEqual(case_diameter, original)
         joined = " ".join(payload.get("notes", []) + payload.get("questions", []))
         self.assertIn("focus is Dial", joined)
         self.assertIn("case.diameter_mm", joined)

@@ -10,6 +10,7 @@ Provenance tags
 user      the user typed it (prompt or form)
 derived   filled in by the solver, reproducible from other fields
 sourced   copied from an external source (URL kept, timestamped)
+inferred  engineering envelope or schematic value, explicitly not manufacturer data
 not_found looked for, not published (kept as null)
 """
 
@@ -17,9 +18,11 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
+from . import custom_geometry
 from .modules import COMPLICATIONS
 
 # ---------------------------------------------------------------------------
@@ -32,13 +35,22 @@ from .modules import COMPLICATIONS
 F = lambda kind, default, unit="", **kw: dict(kind=kind, default=default, unit=unit, **kw)
 
 CASE = {
-    "diameter_mm": F("num", 40.0, "mm", min=30, max=46, essential=True),
-    "lug_to_lug_mm": F("num", 48.0, "mm", min=36, max=56),
-    "thickness_mm": F("num", 11.0, "mm", min=7, max=18, essential=True),
+    # The registry covers documented haute horlogerie cases as well as normal
+    # production watches.  A 49 mm Opera platform is source-grounded, not an
+    # arbitrary oversize value.
+    "diameter_mm": F("num", 40.0, "mm", min=30, max=56, essential=True),
+    "lug_to_lug_mm": F("num", 48.0, "mm", min=36, max=64),
+    "thickness_mm": F("num", 11.0, "mm", min=7, max=24, essential=True),
     "lug_width_mm": F("num", 20.0, "mm", min=16, max=24),
+    # A faceted case is a deterministic reduced-segment revolution, not a
+    # boolean-cut polygon solid.  The facet count is the actual radial segment
+    # count used by the case and bezel mesh builders.
+    "profile": F("enum", "round", choices=["round", "faceted"]),
+    "facet_count": F("int", 8, "", min=6, max=16),
     "material": F("enum", "316L stainless steel",
-                  choices=["316L stainless steel", "titanium", "bronze", "ceramic",
-                           "carbon", "18k yellow gold", "18k rose gold"]),
+                  choices=["unspecified", "316L stainless steel", "titanium",
+                           "bronze", "ceramic", "carbon", "18k yellow gold",
+                           "18k rose gold", "18k white gold"]),
     "finish": F("enum", "brushed", choices=["brushed", "polished", "satin",
                                            "bead-blasted", "PVD black", "two-tone"]),
     "water_resistance_m": F("int", 100, "m", min=0, max=1200),
@@ -64,7 +76,7 @@ CASE = {
 }
 
 DIAL = {
-    "diameter_mm": F("num", 32.0, "mm", min=20, max=42),
+    "diameter_mm": F("num", 32.0, "mm", min=20, max=52),
     "thickness_mm": F("num", 0.4, "mm", min=0.2, max=1.2),
     "color": F("str", "black", essential=True),
     "index_style": F("enum", "applied batons",
@@ -144,11 +156,51 @@ META = {
     "source_url": F("str", ""),
 }
 
+# Parametric W16-inspired automaton.  These are canonical, editable geometry
+# parameters, not manufacturer data: the layout and kinematics are an inferred
+# presentation study.  The group is always present so a saved document can be
+# migrated and edited deterministically, but the cross-field checks below only
+# run when the `w16-automaton` complication is selected.
+AUTOMATA = {
+    "banks": F("int", 4, "", min=1, max=8),
+    "cylinders_per_bank": F("int", 4, "", min=1, max=8),
+    "bank_angles_deg": F("dict", [45.0, 135.0, 225.0, 315.0], "deg"),
+    "bank_pitch_mm": F("num", 7.5, "mm", min=3.0, max=18.0),
+    "bore_mm": F("num", 2.2, "mm", min=0.4, max=8.0),
+    "stroke_mm": F("num", 3.6, "mm", min=0.4, max=14.0),
+    "crank_radius_mm": F("num", 1.8, "mm", min=0.05, max=7.0),
+    "rod_length_mm": F("num", 5.4, "mm", min=1.0, max=30.0),
+    "crank_phase_deg": F("num", 0.0, "deg", min=0.0, max=360.0),
+    "crank_speed_rpm": F("num", 900.0, "rpm", min=1.0, max=12000.0),
+    "firing_order": F("str", "1-9-2-10-3-11-4-12-5-13-6-14-7-15-8-16"),
+    "turbo_radius_mm": F("num", 3.0, "mm", min=0.5, max=9.0),
+    "turbo_speed_rpm": F("num", 120000.0, "rpm", min=0.0, max=400000.0),
+    "tourbillon_incline_deg": F("num", 35.0, "deg", min=0.0, max=80.0),
+    "mounting_envelope_mm": F("num", 38.0, "mm", min=10.0, max=52.0),
+    "cylinder_wall_mm": F("num", 0.45, "mm", min=0.1, max=2.0),
+    "piston_length_mm": F("num", 1.6, "mm", min=0.3, max=6.0),
+    "base_thickness_mm": F("num", 0.9, "mm", min=0.2, max=4.0),
+    "bearing_count": F("int", 5, "", min=3, max=12),
+    "bank_support_count": F("int", 4, "", min=2, max=12),
+}
+
+# Runtime-authored, reviewable parametric parts.  Every entry is a validated
+# primitive record built by watchcad.custom_geometry; no raw mesh bytes or
+# arbitrary code are stored in the document.  The dict is addressed as a whole
+# (and by `custom.parts.<id>` patch paths handled specially by tools).
+CUSTOM = {
+    "parts": F("dict", {}),
+    # Canonical B-rep feature documents.  Keys are feature ids; primitives
+    # feed boolean/modifier features, roots become real analytic solids used
+    # for both the viewer tessellation and the exported STEP file.
+    "features": F("dict", {}),
+}
+
 SCHEMA = {"case": CASE, "dial": DIAL, "hands": HANDS,
           "movement": MOVEMENT, "quartz": QUARTZ, "strap": STRAP,
-          "derived": DERIVED, "meta": META}
+          "automata": AUTOMATA, "custom": CUSTOM, "derived": DERIVED, "meta": META}
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DEFAULTS: dict[str, Any] = {
     group: {name: f["default"] for name, f in fields.items()}
@@ -275,6 +327,9 @@ class Spec:
                 issues.append(issue("error", path, "expected integer"))
             if kind == "enum" and value not in meta.get("choices", []):
                 issues.append(issue("error", path, f"'{value}' is not one of {meta['choices']}"))
+        issues += custom_geometry.validate_parts(self.get("custom.parts"))
+        from . import brep  # noqa: PLC0415 - pure validation, no OCP import
+        issues += brep.validate_feature_document(self.get("custom.features"))
         issues += self._validate_cross_field()
         return issues
 
@@ -297,6 +352,90 @@ class Spec:
             issues.append(issue("warning", "case.caseback", "snap caseback is unusual above 50 m; use screw-down"))
         if self.get("dial.date_window") and "date" not in (self.get("movement.complications") or {}):
             issues.append(issue("info", "dial.date_window", "date window without a date module"))
+        issues += self._validate_automata()
+        return issues
+
+    def _validate_automata(self) -> list[dict]:
+        """Cross-field checks for the parametric W16 automaton.
+
+        These run only when the automaton complication is selected, so an
+        ordinary watch document is not affected by the presence of the additive
+        `automata` field group.
+        """
+        if "w16-automaton" not in (self.get("movement.complications") or {}):
+            return []
+        issues: list[dict] = []
+        banks = self.get("automata.banks")
+        per_bank = self.get("automata.cylinders_per_bank")
+        try:
+            banks_i = int(banks)
+            per_bank_i = int(per_bank)
+        except (TypeError, ValueError):
+            return [issue("error", "automata.banks",
+                          "banks and cylinders_per_bank must be integers")]
+        if banks_i * per_bank_i != 16:
+            issues.append(issue(
+                "error", "automata.cylinders_per_bank",
+                f"{banks_i} banks x {per_bank_i} cylinders = "
+                f"{banks_i * per_bank_i}; the W16 layout requires 16 cylinders"))
+        raw_angles = self.get("automata.bank_angles_deg")
+        if isinstance(raw_angles, dict):
+            raw_angles = list(raw_angles.values())
+        if not isinstance(raw_angles, (list, tuple)):
+            issues.append(issue("error", "automata.bank_angles_deg",
+                                "bank angles must be a list or an object of angles"))
+            angles: list[float] = []
+        else:
+            angles = []
+            for item in raw_angles:
+                try:
+                    value = float(item)
+                except (TypeError, ValueError):
+                    issues.append(issue("error", "automata.bank_angles_deg",
+                                        f"'{item}' is not a finite bank angle"))
+                    continue
+                if not math.isfinite(value):
+                    issues.append(issue("error", "automata.bank_angles_deg",
+                                        f"'{item}' is not a finite bank angle"))
+                    continue
+                angles.append(((value + 180.0) % 360.0) - 180.0)
+        if len(angles) < banks_i:
+            issues.append(issue(
+                "error", "automata.bank_angles_deg",
+                f"{len(angles)} bank angles for {banks_i} banks"))
+        if len({round(value, 6) for value in angles}) != len(angles):
+            issues.append(issue("error", "automata.bank_angles_deg",
+                                "bank angles must be distinct"))
+        radius = self.get("automata.crank_radius_mm")
+        stroke = self.get("automata.stroke_mm")
+        try:
+            if abs(float(stroke) / 2.0 - float(radius)) > 0.02:
+                issues.append(issue(
+                    "error", "automata.stroke_mm",
+                    f"stroke {float(stroke):.2f} mm is not twice the crank "
+                    f"radius {float(radius):.2f} mm"))
+        except (TypeError, ValueError):
+            issues.append(issue("error", "automata.crank_radius_mm",
+                                "stroke and crank radius must be finite numbers"))
+        try:
+            rod = float(self.get("automata.rod_length_mm"))
+            if rod <= float(radius):
+                issues.append(issue(
+                    "error", "automata.rod_length_mm",
+                    f"rod {rod:.2f} mm must be longer than the crank radius"))
+        except (TypeError, ValueError):
+            issues.append(issue("error", "automata.rod_length_mm",
+                                "rod length must be a finite number"))
+        envelope = self.get("automata.mounting_envelope_mm")
+        dial = self.get("dial.diameter_mm")
+        try:
+            if float(envelope) > float(dial):
+                issues.append(issue(
+                    "warning", "automata.mounting_envelope_mm",
+                    f"mounting envelope {float(envelope):.1f} mm is wider than "
+                    f"the {float(dial):.1f} mm dial"))
+        except (TypeError, ValueError):
+            pass
         return issues
 
     # -- copying / io -----------------------------------------------------
@@ -376,8 +515,10 @@ def flatten(node: Any, prefix: str = "") -> list[str]:
 
 def _is_leaf_dict(path: str) -> bool:
     """Derived/parameter dicts are addressed as a whole, not field by field."""
+    if path in ("custom.parts", "custom.features"):
+        return True
     return path.split(".")[-1] in ("train", "barrel", "stack", "torque", "quartz_train",
-                                   "complications", "stages", "meshes")
+                                   "complications", "stages", "meshes", "parts")
 
 
 def deep_update(base: dict, other: dict) -> None:

@@ -72,6 +72,34 @@ MODULES: dict[str, dict] = {
         ratio_note="rack and snail, hour/quarter/minute cams",
         description="Chiming mechanism on racks and snails.",
     ),
+    # Two Opera-platform mechanisms used in the source-grounded starters.  The
+    # costs are engineering estimates for bounded kinematic studies; no claim is
+    # made about the tooth counts or layout of a manufacturer's movement.
+    "triple-axis-tourbillon": dict(
+        name="Triple-axis tourbillon", torque_uW=0.55, height_mm=2.80,
+        envelope_r=0.70, needs="fourth_wheel", dial_opening=True,
+        conflicts=["chronograph", "perpetual-calendar", "minute-repeater"],
+        ratio_note="outer cage 1 rev/min; nested carriers estimated at 2 and 6 rev/min",
+        description="Three nested rotating carriers with an escapement on the inner axis.",
+    ),
+    "music-box": dict(
+        name="Music box", torque_uW=0.45, height_mm=2.20, envelope_r=0.85,
+        needs="barrel", dial_opening=False, conflicts=["minute-repeater"],
+        ratio_note="drum driven from a dedicated barrel; musical pitch not claimed",
+        description="Pinned drum, comb and governor for an on-demand melody mechanism.",
+    ),
+    # Parametric W16-inspired automaton.  The declared height is the stack
+    # contribution used by the solver; the meshes are an inferred presentation
+    # study with schematic kinematics, not a manufacturable engine.
+    "w16-automaton": dict(
+        name="W16 automaton", torque_uW=0.55, height_mm=7.00, envelope_r=0.95,
+        needs="barrel", dial_opening=True,
+        conflicts=["chronograph", "perpetual-calendar", "minute-repeater",
+                   "triple-axis-tourbillon", "music-box"],
+        ratio_note="four banks x four cylinders on one crankshaft; twin turbo rotors inferred",
+        description=("Crank-slider W16 presentation automaton with an inclined "
+                     "tourbillon and two synchronous turbo rotors."),
+    ),
 }
 
 # Base draw of a mechanical movement excluding complications (estimated).

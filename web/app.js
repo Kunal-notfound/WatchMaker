@@ -46,11 +46,25 @@ const DESIGN = {
   optimiseAxes: ["weight", "cost"],
   selectedCandidate: null,
   pendingApply: null,
+  // Explicit rollback target for an applied optimisation candidate.  It is a
+  // history version id found by matching the candidate's baseline checksum,
+  // never a fresh snapshot taken after the apply.
+  rollback: null,
   previewId: "",
   previewToken: 0,
   capabilities: {},
   capabilityKey: "",
   providerKey: false,
+};
+const INTEL = {
+  research: null,
+  assembly: null,
+  reports: [],
+  reportId: "",
+  commitId: "",
+  busy: false,
+  status: "",
+  error: "",
 };
 const CRITIC = {
   report: null,
@@ -71,6 +85,8 @@ const TREE = {
 const WORKSPACE = {
   dock: "verification",
   dockCollapsed: false,
+  previous: "design",
+  navCollapsed: false,
   versions: [],
   historyVersion: null,
   restoreId: null,
@@ -80,11 +96,15 @@ const WORKSPACE = {
 // never fabricates a preview: each thumbnail is drawn from the solved summary.
 const LIBRARY = {
   starters: [],
+  benchmarks: [],
   designs: [],
   loading: false,
   error: "",
   loaded: false,
   busy: "",
+  // Session to return to when the user opens or creates another design.  It is
+  // set from localStorage before the session switches, then reused by Undo.
+  previousSession: "",
 };
 const MOVEMENT = {
   catalog: null,
@@ -113,6 +133,50 @@ const REFERENCE = {
   busy: "",
   compare: null,
   proposals: {},
+  review: null,
+  reviewed: false,
+};
+// Engineering views read the existing /api/engineering/* reports.  They cache
+// backend responses only; no engineering result is computed in the browser.
+const ENGINEERING = {
+  assembly: null,
+  interference: null,
+  swept: null,
+  tolerances: null,
+  readiness: null,
+  reports: [],
+  loading: {},
+  error: {},
+  selectedIssue: null,
+  clearanceMm: 0.05,
+  includeExpected: false,
+};
+// Reverse-engineering evidence is grouped inside the canonical design session.
+// The browser only caches backend responses; it never infers geometry, promotes
+// a mesh or mutates the canonical spec from this workspace.
+const RE = {
+  loaded: false,
+  loading: false,
+  busy: "",
+  error: "",
+  project: null,
+  workflow: null,
+  evidence: null,
+  disagreements: null,
+  canonical: null,
+  media: [],
+  components: [],
+  jobs: [],
+  adapters: [],
+  proposals: [],
+  plans: [],
+  comparisons: [],
+  commits: [],
+  mechanisms: [],
+  mechanismSchema: null,
+  validations: [],
+  jobTimer: 0,
+  selection: { mechanism: "", plan: "", validation: "", authorization: "" },
 };
 const DIAL_SWATCHES = [
   ["black", "#14171c"], ["blue", "#1c3f6e"], ["green", "#204436"],
@@ -125,6 +189,11 @@ let checkFilter = "all";
 let sceneToken = 0;
 let sceneTimer = 0;
 let lastSceneSig = "";
+// Tracks the newest *scheduled* signature, not just the installed one.  When a
+// state flips away and back before the debounce fires, the pending request must
+// target the latest revision instead of being left stale by an early equality
+// check against the last installed scene.
+let pendingSceneSig = "";
 let toastTimer = 0;
 let appliedRevision = 0;
 let renderedRevision = 0;
@@ -133,6 +202,15 @@ const REVISIONED_POSTS = new Set([
   "/api/prompt", "/api/build", "/api/optimise/preview", "/api/agent/variant",
   "/api/agent/undo", "/api/agent/redo", "/api/agent/snapshot", "/api/agent/restore",
   "/api/movements/propose",
+  "/api/reconstruction/compare", "/api/reconstruction/proposal",
+  "/api/reconstruction/refine", "/api/reconstruction/commit",
+  "/api/re/features/extract", "/api/re/vision/propose",
+  "/api/re/geometry/compare", "/api/re/geometry/refine",
+  "/api/re/geometry/plan", "/api/re/geometry/apply",
+  "/api/re/validation/run", "/api/re/commit/final", "/api/re/rollback",
+  "/api/intelligence/assembly/build", "/api/intelligence/apply",
+  "/api/intelligence/rollback",
+  "/api/engineering/interference", "/api/engineering/swept",
   "/api/chat/approve", "/api/chat/reject", "/api/agent/approve",
   "/api/agent/reject", "/api/chat", "/api/agent/run",
 ]);
@@ -278,10 +356,13 @@ function rememberSession(id) {
     // the unchanged checksum as "already rendered".
     sceneToken += 1;
     clearTimeout(sceneTimer);
+    pendingSceneSig = "";
     lastSceneSig = "";
     // A preview token belongs to the session that created it.
     DESIGN.previewToken += 1;
     DESIGN.previewId = "";
+    // History version ids are session-local; do not offer a stale rollback.
+    DESIGN.rollback = null;
     for (const id of ["btnClearPreview", "btnClearPreviewToolbar"]) {
       const clear = $(`#${id}`);
       if (clear) clear.hidden = true;
@@ -295,6 +376,25 @@ function rememberSession(id) {
     REFERENCE.proposals = {};
     REFERENCE.error = "";
     REFERENCE.detailError = "";
+    // A reverse-engineering project is bound to one canonical session.  Evidence
+    // from the previous session must never be shown under a new one.
+    RE.loaded = false;
+    RE.loading = false;
+    RE.busy = "";
+    RE.error = "";
+    RE.project = null;
+    RE.workflow = null;
+    RE.evidence = null;
+    RE.disagreements = null;
+    RE.canonical = null;
+    RE.media = [];
+    RE.components = [];
+    for (const field of ["reverseProjectTitle", "reversePhysicalSubject",
+      "reverseProjectGoal", "reverseAssetSource", "reverseAssetUnits",
+      "reverseAssetCoordinateSystem"]) {
+      const node = $(`#${field}`);
+      if (node) node.value = "";
+    }
   }
   AGENT.sessionId = id;
   try {
@@ -404,6 +504,9 @@ async function boot() {
   $("#btnChats").addEventListener("click", toggleChatHistory);
   $("#btnNewChat").addEventListener("click", newChat);
   $("#btnSettings").addEventListener("click", toggleSettings);
+  $("#btnSettingsBack")?.addEventListener("click", () =>
+    setWorkspace(WORKSPACE.previous || "design"));
+  $("#btnNavToggle")?.addEventListener("click", toggleNav);
   $("#btnProviders").addEventListener("click", openProviders);
   $("#btnProviderSettings").addEventListener("click", openProviders);
   $("#btnProviderTest").addEventListener("click", testProvider);
@@ -421,12 +524,18 @@ async function boot() {
   $("#btnDesignPrompt").addEventListener("click", describeFromReference);
   $("#btnDesignRef").addEventListener("click", () => $("#designReference").click());
   $("#designReference").addEventListener("change", (event) => {
-    attachImages(event);
-    renderDesignReferences();
+    uploadDesignReferenceFiles(event.target?.files);
+    if (event.target) event.target.value = "";
   });
   $("#designPanel").addEventListener("change", onDesignChange);
+  $("#btnIntelResearch")?.addEventListener("click", runIntelResearch);
+  $("#btnIntelSynthesise")?.addEventListener("click", runIntelAssembly);
+  $("#btnIntelReports")?.addEventListener("click", showIntelReports);
+  $("#btnIntelApply")?.addEventListener("click", applyIntelResearch);
+  $("#btnIntelRollback")?.addEventListener("click", rollbackIntelResearch);
   $("#btnNewDesign")?.addEventListener("click", newDesign);
   $("#btnNewDesignTop")?.addEventListener("click", newDesign);
+  $("#btnLibraryUndo")?.addEventListener("click", undoLibraryOpen);
   $("#btnRefreshDesigns")?.addEventListener("click", async () => {
     LIBRARY.loaded = false;
     await loadLibrary(true);
@@ -445,6 +554,18 @@ async function boot() {
   });
   $("#btnClearPreview")?.addEventListener("click", clearCandidatePreview);
   $("#btnClearPreviewToolbar")?.addEventListener("click", clearCandidatePreview);
+  $("#engineeringMore")?.addEventListener("change", (event) => {
+    const value = event.target.value;
+    if (!value) return;
+    if (value === "movement") { openMovementModal(); event.target.value = ""; return; }
+    switchTab(value);
+    event.target.value = "";
+  });
+  document.addEventListener("submit", (event) => {
+    if (!event.target?.dataset?.engineeringForm) return;
+    event.preventDefault();
+    saveEngineeringForm(event.target);
+  });
   $("#btnExpandTree")?.addEventListener("click", () => setTreeExpanded(true));
   $("#btnCollapseTree")?.addEventListener("click", () => setTreeExpanded(false));
   $("#componentSearch")?.addEventListener("input", (event) => {
@@ -464,8 +585,70 @@ async function boot() {
     await loadReferences(true);
     toast("references refreshed");
   });
+  $("#btnReverseNewProject")?.addEventListener("click", createReverseProject);
+  $("#btnReverseSaveProject")?.addEventListener("click", saveReverseProject);
+  $("#btnReverseRefresh")?.addEventListener("click", async () => {
+    await loadReverseProject(true);
+    toast("reverse-engineering evidence refreshed");
+  });
+  $("#btnReverseAddAsset")?.addEventListener("click", () => $("#reverseAssetUpload")?.click?.());
+  $("#reverseAssetUpload")?.addEventListener("change", (event) => {
+    const file = event.target?.files?.[0];
+    ingestReverseAsset(file);
+    if (event.target) event.target.value = "";
+  });
+  $("#btnReverseMediaIngest")?.addEventListener("click", () => $("#reverseMediaUpload")?.click?.());
+  $("#reverseMediaUpload")?.addEventListener("change", (event) => {
+    const file = event.target?.files?.[0];
+    ingestReverseMedia(file);
+    if (event.target) event.target.value = "";
+  });
+  $("#btnReverseExport")?.addEventListener("click", exportReverseEvidence);
+  $("#btnReverseFeatures")?.addEventListener("click", extractReverseFeatures);
+  $("#btnReverseVisionPropose")?.addEventListener("click", proposeReverseVision);
+  $("#btnReverseFeatureJob")?.addEventListener("click", () => startReverseJob("feature_extraction"));
+  $("#btnReverseVisionJob")?.addEventListener("click", () => startReverseJob("vision_proposal"));
+  $("#btnReverseJobRefresh")?.addEventListener("click", async () => {
+    RE.loaded = false;
+    await loadReverseProject(true);
+    toast("reverse-engineering jobs refreshed");
+  });
+  $("#btnReverseAlignment")?.addEventListener("click", alignReverseViews);
+  $("#btnReverseCompare")?.addEventListener("click", compareReverseGeometry);
+  $("#btnReversePlan")?.addEventListener("click", planReverseGeometry);
+  $("#btnReverseRefine")?.addEventListener("click", refineReverseGeometry);
+  $("#btnReversePlanApprove")?.addEventListener("click", approveReversePlan);
+  $("#btnReversePlanApply")?.addEventListener("click", applyReversePlan);
+  $("#btnReverseMechanismBuild")?.addEventListener("click", buildReverseMechanism);
+  $("#btnReverseMechanismReview")?.addEventListener("click", reviewReverseMechanism);
+  $("#btnReverseValidationRun")?.addEventListener("click", runReverseValidation);
+  $("#btnReverseValidationReview")?.addEventListener("click", reviewReverseValidation);
+  $("#btnReverseFinalCommit")?.addEventListener("click", commitReverseFinal);
+  $("#btnReverseRollback")?.addEventListener("click", rollbackReverseCommit);
+  $("#reversePlanSelect")?.addEventListener("change", (event) => {
+    RE.selection.plan = String(event.target.value || "");
+    renderReverseGeometry();
+  });
+  $("#reverseMechanismGraph")?.addEventListener("change", (event) => {
+    RE.selection.mechanism = String(event.target.value || "");
+    renderReverseMechanics();
+  });
+  $("#reverseMechanismTargetType")?.addEventListener("change", renderReverseMechanics);
+  $("#reverseValidationSelect")?.addEventListener("change", (event) => {
+    RE.selection.validation = String(event.target.value || "");
+    renderReverseValidation();
+  });
+  $("#reverseAuthorizationSelect")?.addEventListener("change", (event) => {
+    RE.selection.authorization = String(event.target.value || "");
+    renderReverseValidation();
+  });
   $("#referenceDetail")?.addEventListener("submit", onReferenceSubmit);
   $("#referenceDetail")?.addEventListener("click", onReferenceClick);
+  $("#referenceDetail")?.addEventListener("change", (event) => {
+    if (!event.target?.matches?.("[data-reference-review-check]")) return;
+    REFERENCE.reviewed = Boolean(event.target.checked);
+    renderReferenceDetail();
+  });
   $("#btnMovementSearch").addEventListener("click", loadMovementList);
   $("#movementSearch").addEventListener("keydown", (event) => {
     if (event.key === "Enter") { event.preventDefault(); loadMovementList(); }
@@ -523,6 +706,8 @@ async function boot() {
   setupViewer();
   restorePanels();
   restoreDock();
+  try { setNavCollapsed(window.localStorage?.getItem("watchcad.nav.collapsed") === "1"); }
+  catch { setNavCollapsed(false); }
   bindViewerBridge();
   try {
     setWorkspace(window.localStorage?.getItem("watchcad.workspace") || "design");
@@ -546,33 +731,26 @@ async function boot() {
     // session changes and can invalidate in-flight scene loads.
     rememberSession(state.session?.session_id || currentSession());
     appliedRevision = Number(state.revision || 0) || appliedRevision;
-    // First launch: the canonical server default is a bare diver with no
-    // strap. Seed the flagship integrated-bracelet watch once per browser
-    // profile so the studio opens on a considered, fully specified timepiece.
-    // Non-browser harnesses keep the server default untouched.
+    // First launch: the canonical server default is already the source-grounded
+    // Vantara study. Older browser profiles may still hold a generic seed, so
+    // migrate those once to the current flagship. Non-browser harnesses keep the
+    // server default untouched.
     try {
-      const seeded = window.localStorage?.getItem("watchcad.seeded");
-      if (document.body && !seeded && state.spec?.data?.strap?.material === "none") {
+      const seeded = window.localStorage?.getItem("watchcad.seed-vantara");
+      const name = state.spec?.data?.meta?.name || "";
+      if (document.body && !seeded && !/vantara/i.test(name)) {
         const flagship = await api("/api/reset", {
-          starter: "integrated-luxury", name: "Aurelian 42",
+          starter: "jacob-opera-vantara",
         });
         if (flagship?.spec) {
           STATE = flagship;
-          const seededSession = flagship.session?.session_id || currentSession();
-          rememberSession(seededSession);
+          rememberSession(flagship.session?.session_id || currentSession());
           appliedRevision = Number(flagship.revision || 0) || appliedRevision;
-          window.localStorage?.setItem("watchcad.seeded", "1");
-          // Reset writes the starter name into the spec; sync the session title
-          // so the design library shows "Aurelian 42" instead of a session id.
-          try {
-            await api("/api/designs/rename", {
-              session_id: seededSession, name: "Aurelian 42",
-            });
-            LIBRARY.loaded = false;
-          } catch { /* the design remains usable with its session title */ }
+          window.localStorage?.setItem("watchcad.seed-vantara", "1");
+          LIBRARY.loaded = false;
         }
       }
-    } catch { /* a read-only harness keeps the starter design */ }
+    } catch { /* a read-only harness keeps the server default */ }
     IDEAS = Object.fromEntries((schema.ideas || []).map((item) => [item.id, item.prompt]));
     setComponents(components);
     renderExamples();
@@ -581,6 +759,9 @@ async function boot() {
     ensureViewerSize();
     await loadScene(true);
     setViewFromHash();
+    // Workspace restoration happens before the canonical session is known.  Load
+    // the reverse-engineering snapshot only after the session has settled.
+    if (document.body?.dataset?.workspace === "reverse") await loadReverseProject(true);
   } catch (error) {
     toast(`cannot reach the engine: ${error.message}`, true);
   }
@@ -602,6 +783,8 @@ function renderAll() {
   renderComponentTree();
   renderVerificationDock();
   renderReferences();
+  renderEngineeringViews();
+  renderReverse();
   renderTimelineDock();
   renderComparisonDock();
 }
@@ -617,6 +800,7 @@ function applyState(state, options = {}) {
   STATE = state;
   if (revision) appliedRevision = revision;
   const checksum = state.spec?.data?.derived?.checksum || "";
+  if (checksum !== previous) invalidateEngineering();
   renderHeader();
   renderFacts();
   renderChecks();
@@ -631,6 +815,15 @@ function applyState(state, options = {}) {
   renderComponentTree();
   renderVerificationDock();
   if (activeTab === "references") renderReferences();
+  renderEngineeringViews();
+  if (document.body?.dataset?.workspace === "reverse" && RE.loaded && !RE.busy
+      && (checksum !== previous || revision !== previousRevision)) {
+    // The canonical binding is read-only but its revision/checksum must stay
+    // accurate when the user edits the design in another workspace.  An in-flight
+    // RE action refreshes reports itself after applyState() returns; starting a
+    // second unawaited load here would race it and clear RE.busy too early.
+    loadReverseProject(true);
+  }
   if (options.scene !== false
       && (checksum !== previous || revision !== previousRevision)) scheduleScene();
   renderSessionChip();
@@ -661,11 +854,24 @@ const WORKSPACE_COPY = {
     label: "My Designs",
     hint: "Every card is a canonical specification; open one to continue.",
   },
+  settings: {
+    label: "Settings",
+    hint: "Model endpoints and research options; keys stay in the provider vault.",
+  },
+  // Sixth workspace: keep the existing 1-5 shortcuts stable.
+  reverse: {
+    label: "Reverse Engineering",
+    hint: "Group physical evidence, review uncertainty and bind it to the shared design session.",
+  },
 };
+const WORKSPACES = Object.keys(WORKSPACE_COPY);
 
 function setWorkspace(name) {
-  const next = ["design", "engineering", "optimise", "mydesigns"].includes(name)
-    ? name : "design";
+  const next = WORKSPACES.includes(name) ? name : "design";
+  const current = String(document.body?.dataset?.workspace || "");
+  if (current && current !== next) {
+    WORKSPACE.previous = current === "settings" ? (WORKSPACE.previous || "design") : current;
+  }
   if (document.body?.dataset) document.body.dataset.workspace = next;
   $$("#workspaces button").forEach((button) =>
     button.classList.toggle("active", button.dataset.workspace === next));
@@ -675,11 +881,457 @@ function setWorkspace(name) {
   if (label) label.textContent = copy.label;
   if (hint) hint.textContent = copy.hint;
   try { window.localStorage?.setItem("watchcad.workspace", next); } catch { /* ignore */ }
+  if (next === "settings") {
+    // Settings is a standalone page: no assistant drawer or inspector context
+    // is needed to reach it, and incompatible overlays are closed.
+    toggleAiDrawer(false);
+    if ($("#chatSidebar")) $("#chatSidebar").hidden = true;
+    for (const id of ["movementModal", "historyModal", "compareModal"]) {
+      if ($(`#${id}`)?.hidden === false) hideModal(id);
+    }
+    CHAT.settingsOpen = true;
+    const box = $("#settingsBox");
+    if (box) box.hidden = false;
+    loadSettings();
+  } else {
+    if (CHAT.settingsOpen) {
+      CHAT.settingsOpen = false;
+      const box = $("#settingsBox");
+      if (box) box.hidden = true;
+    }
+  }
   if (next === "design") renderDesignPanel();
   if (next === "optimise") { renderOptimisation(); renderComparisonDock(); }
-  if (next === "engineering") renderVerificationDock();
+  if (next === "engineering") { renderVerificationDock(); loadEngineeringViews(); }
   if (next === "mydesigns") renderMyDesigns();
-  if (next !== "mydesigns") { ensureViewerSize(); requestRender(); }
+  if (next === "reverse") {
+    renderReverse();
+    // The initial workspace restore runs before boot has identified the
+    // canonical session; boot reloads it once /api/state is available.
+    if (STATE) loadReverseProject();
+    scheduleReverseJobPolling();
+  } else if (typeof scheduleReverseJobPolling === "function") {
+    scheduleReverseJobPolling();
+  }
+  if (next !== "mydesigns" && next !== "settings") { ensureViewerSize(); requestRender(); }
+}
+
+/* The primary rail can collapse to icon-only mode.  The preference survives a
+   reload; the grid column follows the body class so the viewport resizes with
+   the rail instead of being overdrawn by it. */
+function setNavCollapsed(collapsed) {
+  const value = Boolean(collapsed);
+  WORKSPACE.navCollapsed = value;
+  if (document.body?.classList) document.body.classList.toggle("nav-collapsed", value);
+  const rail = $("#navRail");
+  rail?.classList?.toggle("collapsed", value);
+  const button = $("#btnNavToggle");
+  if (button) {
+    button.setAttribute?.("aria-expanded", String(!value));
+    button.setAttribute?.("aria-label", value ? "Expand navigation" : "Collapse navigation");
+    button.title = value ? "Expand navigation (icons and labels)" : "Collapse navigation (icons only)";
+    const icon = $(".nav-icon", button);
+    if (icon) icon.textContent = value ? "⇥" : "⇤";
+    const text = $(".nav-text", button);
+    if (text) text.textContent = value ? "Expand" : "Collapse";
+  }
+  try { window.localStorage?.setItem("watchcad.nav.collapsed", value ? "1" : ""); } catch { /* ignore */ }
+  ensureViewerSize();
+  requestRender();
+}
+
+function toggleNav() { setNavCollapsed(!WORKSPACE.navCollapsed); }
+
+/* -------------------------------------------------- engineering workbench */
+const ENGINEERING_VIEWS = ["materials", "assembly", "clearance", "readiness"];
+
+function invalidateEngineering() {
+  for (const key of ["assembly", "interference", "swept", "tolerances",
+    "readiness", "reports"]) ENGINEERING[key] = null;
+  ENGINEERING.selectedIssue = null;
+}
+
+function engineeringStatus(value) {
+  const map = {
+    pass: ["Passed", "good"],
+    review: ["Failed · review", "bad"],
+    fail: ["Failed", "bad"],
+    unknown: ["Not checked · truncated", "warn"],
+    pending: ["Not checked", "dim"],
+    manual_pending: ["Manual approval required", "warn"],
+    blocked: ["Blocked by earlier stage", "bad"],
+    met: ["Met", "good"],
+  };
+  const [label, cls] = map[String(value || "")] || ["Not checked", "dim"];
+  return `<span class="eng-status ${cls}">${esc(label)}</span>`;
+}
+
+async function loadEngineeringViews(name = "all") {
+  const targets = name === "all" ? ENGINEERING_VIEWS : [name];
+  const jobs = [];
+  const session = currentSession();
+  if (targets.includes("assembly") && !ENGINEERING.assembly) {
+    ENGINEERING.loading.assembly = true;
+    jobs.push(api(withSession("/api/engineering/assembly"))
+      .then((data) => { ENGINEERING.assembly = data; })
+      .catch((error) => { ENGINEERING.error.assembly = error.message; })
+      .finally(() => { ENGINEERING.loading.assembly = false; }));
+  }
+  if (targets.includes("clearance")) {
+    if (!ENGINEERING.interference) {
+      ENGINEERING.loading.interference = true;
+      jobs.push(api("/api/engineering/interference", {
+        clearance_mm: ENGINEERING.clearanceMm,
+        include_expected: ENGINEERING.includeExpected,
+      }).then((data) => { ENGINEERING.interference = data.report || null; })
+        .catch((error) => { ENGINEERING.error.interference = error.message; })
+        .finally(() => { ENGINEERING.loading.interference = false; }));
+    }
+    if (!ENGINEERING.swept) {
+      ENGINEERING.loading.swept = true;
+      jobs.push(api("/api/engineering/swept", {
+        clearance_mm: ENGINEERING.clearanceMm,
+        angles_deg: [0, 45, 90, 135, 180, 225, 270, 315],
+      }).then((data) => { ENGINEERING.swept = data.report || null; })
+        .catch((error) => { ENGINEERING.error.swept = error.message; })
+        .finally(() => { ENGINEERING.loading.swept = false; }));
+    }
+    if (!ENGINEERING.tolerances) {
+      ENGINEERING.loading.tolerances = true;
+      jobs.push(api(withSession("/api/engineering/tolerances"))
+        .then((data) => { ENGINEERING.tolerances = data; })
+        .catch((error) => { ENGINEERING.error.tolerances = error.message; })
+        .finally(() => { ENGINEERING.loading.tolerances = false; }));
+    }
+  }
+  if (targets.includes("readiness")) {
+    if (!ENGINEERING.readiness) {
+      ENGINEERING.loading.readiness = true;
+      jobs.push(api(withSession("/api/engineering/readiness"))
+        .then((data) => { ENGINEERING.readiness = data.readiness || null; })
+        .catch((error) => { ENGINEERING.error.readiness = error.message; })
+        .finally(() => { ENGINEERING.loading.readiness = false; }));
+    }
+    if (!ENGINEERING.reports) {
+      jobs.push(api(withSession("/api/engineering/reports?kind=manual_approval"))
+        .then((data) => { ENGINEERING.reports = data.reports || []; })
+        .catch(() => { ENGINEERING.reports = []; }));
+    }
+  }
+  if (!session) return;
+  await Promise.all(jobs);
+  renderEngineeringViews();
+}
+
+function renderEngineeringViews() {
+  renderMaterials();
+  renderAssembly();
+  renderClearance();
+  renderReadiness();
+}
+
+function renderMaterials() {
+  const holder = $("#materialsBody");
+  if (!holder || !STATE || !SCHEMA) return;
+  const spec = STATE.spec.data || {};
+  const provenance = STATE.spec.provenance || {};
+  const paths = [];
+  for (const fields of Object.values(SCHEMA.groups || {})) {
+    for (const field of fields || []) {
+      if (/material|finish|colou?r|lume|index_material/.test(field.path || "")) {
+        paths.push(field);
+      }
+    }
+  }
+  const rows = paths.map((field) => {
+    const note = provenance[field.path]?.note || provenance[field.path]?.source || "";
+    const tag = provenance[field.path]?.tag || "default";
+    return `<div class="eng-row"><span>${esc(field.path)}</span>
+      <b>${esc(String(getPath(spec, field.path) ?? "—"))}</b>
+      <span class="provenance ${esc(tag)}">${esc(tag)}</span>
+      <small>${esc(note)}</small></div>`;
+  }).join("");
+  holder.innerHTML = `<div class="eng-section">
+    <header class="eng-section-head"><span class="eyebrow">Canonical fields</span>
+      <h3>Materials and provenance</h3></header>
+    <p class="eng-note">Values below come from the canonical specification. Tags describe
+      where each value came from; a default value is not a verified material choice.</p>
+    <div class="eng-rows">${rows || `<div class="empty-note">No material fields available.</div>`}</div>
+    <div class="eng-actions"><button class="btn small" data-tool="movement-dialog">Inspect calibre provenance</button></div>
+  </div>`;
+}
+
+function renderAssembly() {
+  const holder = $("#assemblyBody");
+  if (!holder) return;
+  const report = ENGINEERING.assembly;
+  if (ENGINEERING.loading.assembly && !report) {
+    holder.innerHTML = `<div class="empty-note">Reading the assembly report…</div>`;
+    return;
+  }
+  if (!report) {
+    holder.innerHTML = `<div class="empty-note">${esc(ENGINEERING.error.assembly || "Assembly data is unavailable.")}</div>`;
+    return;
+  }
+  const parts = report.parts || [];
+  const selectedName = ENGINEERING.selectedPart || "";
+  const selected = parts.find((part) => part.name === selectedName);
+  const groups = new Map();
+  for (const part of parts) {
+    const parent = part.functional_parent || "root";
+    if (!groups.has(parent)) groups.set(parent, []);
+    groups.get(parent).push(part);
+  }
+  const tree = [...groups.entries()].map(([parent, children]) => `<div class="eng-group">
+    <div class="eng-group-head"><b>${esc(parent)}</b><span>${children.length} part${children.length === 1 ? "" : "s"}</span></div>
+    ${children.map((part) => `<button type="button" class="eng-part${part.name === selectedName ? " active" : ""}"
+        data-assembly-part="${esc(part.name)}" aria-pressed="${part.name === selectedName}">
+        <span>${esc(part.name)}</span><small>${esc(part.role)}</small></button>`).join("")}
+  </div>`).join("");
+  const detail = selected ? `<div class="eng-detail">
+    <h4>${esc(selected.name)}</h4>
+    <div class="eng-detail-grid">
+      <span>Role</span><b>${esc(selected.role)}</b>
+      <span>Functional parent</span><b>${esc(selected.functional_parent)}</b>
+      <span>Material</span><b>${esc(selected.material || "—")}</b>
+      <span>Triangles</span><b>${metric(selected.triangles || 0, 0)}</b>
+      <span>Position (mm)</span><b>${(selected.approx_position_mm || []).map((v) => metric(v, 2)).join(", ")}</b>
+      <span>Bounds (mm)</span><b>${(selected.bounds_mm?.size || []).map((v) => metric(v, 2)).join(" × ")}</b>
+    </div>
+    <p class="eng-note">${esc(selected.pose_source || "")}</p>
+  </div>` : `<div class="empty-note">Select a part to inspect its measured mesh envelope and grouping.</div>`;
+  const orphanRoles = parts.filter((part) => part.functional_parent === "root"
+    && part.role !== "case").map((part) => part.name);
+  const missing = orphanRoles.length
+    ? `<div class="eng-issue"><b>Unmapped grouping</b><span>${esc(orphanRoles.join(", "))} has no functional parent in the report.</span></div>`
+    : `<div class="eng-note">Every reported part has a functional grouping hint.</div>`;
+  holder.innerHTML = `<div class="eng-section">
+    <header class="eng-section-head"><span class="eyebrow">${metric(report.part_count || parts.length, 0)} parts</span>
+      <h3>Assembly hierarchy</h3></header>
+    <div class="eng-actions"><button class="btn small" data-engineering-action="explode">Exploded view</button>
+      <button class="btn small ghost" data-engineering-action="collapse-explode">Reset view</button></div>
+    <p class="eng-note">Functional parents are grouping hints from the mesh report, not validated mechanical joints.</p>
+    <div class="eng-split"><div class="eng-tree">${tree || `<div class="empty-note">No parts reported.</div>`}</div>${detail}</div>
+    <div class="eng-missing"><b>Relationship gaps</b>${missing}</div>
+    <ul class="eng-limits">${(report.notes || []).map((note) => `<li>${esc(note)}</li>`).join("")}</ul>
+  </div>`;
+}
+
+function highlightIssueParts(raw) {
+  const names = String(raw || "").split("|").filter(Boolean);
+  if (!names.length) return;
+  selectPartByName(names[0]);
+  const rest = names.slice(1).join(" and ");
+  toast(rest ? `highlighted ${names[0]}; also check ${rest}` : `highlighted ${names[0]}`);
+}
+
+function renderClearance() {
+  const holder = $("#clearanceBody");
+  if (!holder) return;
+  const interference = ENGINEERING.interference;
+  const swept = ENGINEERING.swept;
+  const tolerances = ENGINEERING.tolerances;
+  const check = interference?.summary || {};
+  const sweep = swept?.summary || {};
+  const conflicts = (interference?.pairs || []).map((pair, index) => ({ pair, index }))
+    .filter((row) => row.pair.action === "review"
+      && (row.pair.narrow_phase || {}).intersection_detected);
+  const rows = (interference?.pairs || []).slice(0, 80).map((pair, index) => {
+    const narrow = pair.narrow_phase || {};
+    const status = narrow.intersection_detected ? "Failed" : pair.expected_interface ? "Expected" : "Passed";
+    const cls = narrow.intersection_detected ? "bad" : pair.expected_interface ? "warn" : "good";
+    return `<tr><td>${esc(pair.a)}</td><td>${esc(pair.b)}</td>
+      <td>${esc(pair.aabb_relation)}</td>
+      <td>${pair.aabb_distance_mm === undefined ? "—" : metric(pair.aabb_distance_mm, 3)}</td>
+      <td>${narrow.tested_pairs === undefined ? "not sampled" : `${metric(narrow.tested_pairs, 0)} pairs${narrow.truncated ? " · truncated" : ""}`}</td>
+      <td><span class="eng-status ${cls}">${status}</span></td>
+      <td><button class="btn small ghost" data-engineering-highlight="${esc(pair.a)}|${esc(pair.b)}">Show</button></td></tr>`;
+  }).join("");
+  const issues = conflicts.length ? conflicts.map(({ pair }) => `<div class="eng-issue">
+    <b>${esc(pair.a)} ↔ ${esc(pair.b)}</b>
+    <span>${esc(pair.roles.join(" / "))} · AABB ${esc(pair.aabb_relation)} ·
+      ${metric(pair.aabb_distance_mm || 0, 3)} mm · sampled intersection</span>
+    <button class="btn small" data-engineering-highlight="${esc(pair.a)}|${esc(pair.b)}">Highlight parts</button>
+  </div>`).join("") : `<div class="eng-note">No sampled intersections were reported.</div>`;
+  const contacts = (swept?.contacts || []).map((entry) => `<div class="eng-issue">
+    <b>${esc(entry.hand)} ↔ ${esc(entry.obstacle)}</b>
+    <span>${metric(entry.angle_deg, 0)}° · ${esc(entry.aabb_relation)}</span>
+    <button class="btn small" data-engineering-highlight="${esc(entry.hand)}|${esc(entry.obstacle)}">Highlight parts</button>
+  </div>`).join("") || `<div class="eng-note">No hand sweeps reported a sampled contact.</div>`;
+  const entries = (tolerances?.entries || []).map((entry) => `<div class="eng-row">
+    <span>${esc(entry.path)}</span><b>${metric(entry.nominal_mm, 2)} mm</b>
+    <span>+${metric(entry.plus_mm, 2)} / −${metric(entry.minus_mm, 2)}</span>
+    <span>[${metric(entry.lower_mm, 2)}, ${metric(entry.upper_mm, 2)}]</span></div>`).join("");
+  const toleranceFields = (tolerances?.critical_paths || []).map((path) => {
+    const entry = (tolerances.entries || []).find((row) => row.path === path);
+    const nominal = STATE?.spec?.data ? getPath(STATE.spec.data, path) : null;
+    return `<label>${esc(path)} <small>nominal ${nominal === null || nominal === undefined ? "—" : `${metric(nominal, 2)} mm`}</small>
+      <span class="tol-inputs"><input type="number" step="0.01" min="0" name="plus:${esc(path)}" value="${entry ? esc(entry.plus_mm) : "0"}"> +
+        <input type="number" step="0.01" min="0" name="minus:${esc(path)}" value="${entry ? esc(entry.minus_mm) : "0"}"></span></label>`;
+  }).join("");
+  const limits = (tolerances?.stale) ? `<p class="eng-warning">Stored tolerances were recorded against a different specification revision. Re-enter them before relying on the limits.</p>` : "";
+  holder.innerHTML = `<div class="eng-section">
+    <header class="eng-section-head"><span class="eyebrow">Sampled diagnostics</span><h3>Clearance and interference</h3></header>
+    <div class="eng-controls">
+      <label>Clearance (mm) <input id="engClearance" type="number" min="0" max="5" step="0.01" value="${esc(ENGINEERING.clearanceMm)}"></label>
+      <label class="checkline"><input id="engIncludeExpected" type="checkbox" ${ENGINEERING.includeExpected ? "checked" : ""}> Include expected contacts</label>
+      <button class="btn small" data-engineering-action="run-interference">Run interference</button>
+      <button class="btn small" data-engineering-action="run-swept">Run swept check</button>
+    </div>
+    <div class="eng-chips">${engineeringStatus(check.status)}<span class="chip">${metric(check.broad_phase_pairs || 0, 0)} pairs</span>
+      <span class="chip">${metric(check.expected_contact_pairs || 0, 0)} expected</span>
+      <span class="chip ${check.approximate_intersections ? "bad" : ""}">${metric(check.approximate_intersections || 0, 0)} sampled intersections</span>
+      ${engineeringStatus(sweep.status)}<span class="chip">${metric(sweep.contact_count || 0, 0)} sweep contacts</span></div>
+    <div class="eng-issues"><b>Issues</b>${issues}</div>
+    <div class="eng-issues"><b>Hand sweep contacts</b>${contacts}</div>
+    <div class="eng-table-wrap"><table class="eng-table"><thead><tr><th>A</th><th>B</th><th>AABB</th><th>Gap</th><th>Narrow phase</th><th>Status</th><th></th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="7">${ENGINEERING.loading.interference ? "Running analysis…" : "No report available."}</td></tr>`}</tbody></table></div>
+    <ul class="eng-limits">${(interference?.limitations || []).concat(swept?.limitations || []).map((note) => `<li>${esc(note)}</li>`).join("")}</ul>
+  </div>
+  <div class="eng-section">
+    <header class="eng-section-head"><span class="eyebrow">Declared values</span><h3>Tolerance entry</h3></header>
+    <p class="eng-note">The verifier models seven interfaces at ±0.04 mm each. Limits below are
+      nominal ± declared tolerance; no per-feature solid stack is claimed.</p>
+    ${limits}
+    <div class="eng-rows">${entries || `<div class="empty-note">No tolerance entries recorded.</div>`}</div>
+    <form class="eng-form" data-engineering-form="tolerances">
+      ${toleranceFields}
+      <button class="btn small primary" type="submit">Save tolerances</button>
+    </form>
+  </div>`;
+}
+
+function renderReadiness() {
+  const holder = $("#readinessBody");
+  if (!holder) return;
+  const report = ENGINEERING.readiness;
+  if (ENGINEERING.loading.readiness && !report) {
+    holder.innerHTML = `<div class="empty-note">Reading readiness evidence…</div>`;
+    return;
+  }
+  if (!report) {
+    holder.innerHTML = `<div class="empty-note">${esc(ENGINEERING.error.readiness || "Readiness evidence is unavailable.")}</div>`;
+    return;
+  }
+  const stages = (report.stages || []).map((stage) => {
+    const evidence = (stage.evidence || []).slice(0, 4).map((item) => {
+      const bits = Object.entries(item).filter(([key]) => !["kind", "id", "checksum"].includes(key))
+        .slice(0, 3).map(([key, value]) => `${key}: ${typeof value === "object" ? "—" : String(value)}`);
+      return `<li><b>${esc(item.kind || "evidence")}</b>${bits.length ? ` · ${esc(bits.join(" · "))}` : ""}${item.status ? ` · ${esc(item.status)}` : ""}</li>`;
+    }).join("");
+    return `<div class="eng-stage ${esc(stage.status)}">
+      <div class="eng-stage-head"><b>${esc(stage.code)} · ${esc(stage.label)}</b>${engineeringStatus(stage.status)}</div>
+      <ul>${stage.criteria.map((text) => `<li>${esc(text)}</li>`).join("")}</ul>
+      <ul class="eng-evidence">${evidence || `<li>No evidence recorded.</li>`}</ul>
+      ${stage.manual_required ? `<span class="chip warn">manual review</span>` : `<span class="chip">automated</span>`}
+    </div>`;
+  }).join("");
+  holder.innerHTML = `<div class="eng-readiness">
+    <div class="eng-chips"><span class="chip good">Current ${esc(report.current_code || "L0")}</span>
+      ${engineeringStatus(report.stages?.[report.current_level]?.status)}</div>
+    <p class="eng-note">Readiness follows evidence in order. A visually complete watch does not pass
+      assembly, tolerance or prototype gates automatically.</p>
+    <div class="eng-stages">${stages}</div>
+    <div class="eng-issue"><b>Next requirements</b><span>${esc((report.next_requirements || []).join(" · ") || "All automated criteria met.")}</span></div>
+    <form class="eng-form" data-engineering-form="approval">
+      <label>Approval level <select name="level"><option value="4">L4 · manufacturing review</option><option value="5">L5 · prototype tested</option></select></label>
+      <label>Review note <input name="note" placeholder="What was inspected and by whom"></label>
+      <label>Approver <input name="approver" placeholder="Name or role"></label>
+      <button class="btn small" type="submit">Record manual approval</button>
+    </form>
+    <ul class="eng-limits">${(report.unsupported || []).map((item) => `<li>${esc(item)}</li>`).join("")}</ul>
+  </div>`;
+}
+
+async function runEngineeringAction(action) {
+  if (!STATE) return;
+  if (action === "explode") { setExplodeValue(70, true); toast("exploded assembly view"); return; }
+  if (action === "collapse-explode") { setExplodeValue(0, true); toast("assembled view restored"); return; }
+  try {
+    if (action === "run-interference") {
+      ENGINEERING.clearanceMm = Number($("#engClearance")?.value ?? ENGINEERING.clearanceMm);
+      ENGINEERING.includeExpected = Boolean($("#engIncludeExpected")?.checked);
+      ENGINEERING.interference = null;
+      ENGINEERING.loading.interference = true;
+      renderClearance();
+      const data = await api("/api/engineering/interference", {
+        clearance_mm: ENGINEERING.clearanceMm,
+        include_expected: ENGINEERING.includeExpected,
+      });
+      ENGINEERING.interference = data.report || null;
+      ENGINEERING.readiness = null;
+    } else if (action === "run-swept") {
+      ENGINEERING.swept = null;
+      ENGINEERING.loading.swept = true;
+      renderClearance();
+      const data = await api("/api/engineering/swept", {
+        clearance_mm: ENGINEERING.clearanceMm,
+        angles_deg: [0, 45, 90, 135, 180, 225, 270, 315],
+      });
+      ENGINEERING.swept = data.report || null;
+      ENGINEERING.readiness = null;
+    }
+    await loadEngineeringViews("readiness");
+    renderEngineeringViews();
+  } catch (error) {
+    toast(error.message, true);
+    renderEngineeringViews();
+  } finally {
+    ENGINEERING.loading.interference = false;
+    ENGINEERING.loading.swept = false;
+  }
+}
+
+async function saveEngineeringForm(form) {
+  const values = referenceFormValues(form);
+  const mode = form.dataset.engineeringForm;
+  if (mode === "tolerances") {
+    const entries = [];
+    for (const [key, raw] of Object.entries(values)) {
+      if (!key.startsWith("plus:")) continue;
+      const path = key.slice(5);
+      const plus = Number(raw || 0);
+      const minus = Number(values[`minus:${path}`] || 0);
+      if (!Number.isFinite(plus) || !Number.isFinite(minus) || plus < 0 || minus < 0) {
+        toast("tolerances must be non-negative numbers", true);
+        return;
+      }
+      if (plus || minus) entries.push({ path, plus_mm: plus, minus_mm: minus });
+    }
+    try {
+      const data = await api("/api/engineering/tolerances", { entries });
+      ENGINEERING.tolerances = {
+        entries: (data.report || {}).entries || [],
+        critical_paths: ENGINEERING.tolerances?.critical_paths || [],
+        stale: false,
+      };
+      ENGINEERING.readiness = null;
+      toast(entries.length ? "tolerances recorded" : "tolerances cleared");
+      await loadEngineeringViews("readiness");
+      renderEngineeringViews();
+    } catch (error) { toast(error.message, true); }
+  } else if (mode === "approval") {
+    const level = Number(values.level);
+    const note = String(values.note || "").trim();
+    if (![4, 5].includes(level) || note.length < 8) {
+      toast("choose L4 or L5 and enter a review note of at least 8 characters", true);
+      return;
+    }
+    const question = level === 5
+      ? "Record that a physical prototype was tested and approved? This is a manual approval and is never inferred from the model."
+      : "Record manual manufacturing approval after reviewing the current evidence?";
+    if (typeof confirm === "function" && !confirm(question)) return;
+    try {
+      await api("/api/engineering/approval", {
+        level, note, approver: values.approver || "user",
+      });
+      ENGINEERING.readiness = null;
+      ENGINEERING.reports = null;
+      toast("manual approval recorded");
+      await loadEngineeringViews("readiness");
+      renderEngineeringViews();
+    } catch (error) { toast(error.message, true); }
+  }
 }
 
 /* --------------------------------------------------------- design studio */
@@ -704,12 +1356,210 @@ function fillDesignSelect(select, path, value) {
 function renderDesignPanel() {
   if (!STATE || !SCHEMA) return;
   const spec = STATE.spec.data;
-  for (const select of $$("#designPanel [data-design-path]")) {
-    fillDesignSelect(select, select.dataset.designPath, getPath(spec, select.dataset.designPath));
+  for (const control of $$("#designPanel [data-design-path]")) {
+    const path = control.dataset.designPath;
+    if (control.tagName && control.tagName.toLowerCase() === "select") {
+      fillDesignSelect(control, path, getPath(spec, path));
+      continue;
+    }
+    const value = Number(getPath(spec, path));
+    if (!Number.isFinite(value)) continue;
+    const next = String(value);
+    if (control.value !== next) control.value = next;
   }
+  const facetInput = $("#designFacetCount");
+  if (facetInput) facetInput.disabled = String(getPath(spec, "case.profile")) !== "faceted";
   renderDesignSwatches();
   renderDesignReferences();
   renderDesignVariations();
+  renderIntel();
+}
+
+/* ------------------------------------------------ design intelligence UI */
+function intelMessage(text, error = false) {
+  INTEL.status = String(text || "");
+  INTEL.error = error ? INTEL.status : "";
+  renderIntel();
+}
+
+async function runIntelResearch() {
+  if (INTEL.busy) return;
+  const query = ($("#intelQuery")?.value || "").trim()
+    || String(STATE?.spec?.data?.meta?.name || "");
+  if (!query) { intelMessage("Enter a watch name or reference.", true); return; }
+  INTEL.busy = true;
+  intelMessage("Researching sources and synthesising the mechanism…");
+  try {
+    const research = await api("/api/intelligence/research", {
+      query, web: false,
+    });
+    const built = await api("/api/intelligence/assembly/build", { query });
+    INTEL.research = research.report || null;
+    INTEL.assembly = built.report || null;
+    INTEL.reportId = INTEL.assembly?.id || "";
+    INTEL.commitId = "";
+    // The canonical spec may have been re-solved by the build route; keep the
+    // revision fence aligned without replacing the whole state for a report.
+    INTEL.error = "";
+    INTEL.status = "";
+    renderIntel();
+    toast("research report ready");
+  } catch (error) {
+    intelMessage(error.message, true);
+  } finally {
+    INTEL.busy = false;
+  }
+}
+
+async function runIntelAssembly() {
+  if (INTEL.busy) return;
+  INTEL.busy = true;
+  intelMessage("Synthesising hidden mechanisms and kinematic closure…");
+  try {
+    const query = ($("#intelQuery")?.value || "").trim()
+      || String(STATE?.spec?.data?.meta?.name || "");
+    const built = await api("/api/intelligence/assembly/build", { query });
+    INTEL.assembly = built.report || null;
+    INTEL.reportId = INTEL.assembly?.id || "";
+    INTEL.commitId = "";
+    INTEL.error = "";
+    INTEL.status = "";
+    renderIntel();
+    toast("assembly report ready");
+  } catch (error) {
+    intelMessage(error.message, true);
+  } finally {
+    INTEL.busy = false;
+  }
+}
+
+async function showIntelReports() {
+  if (INTEL.busy) return;
+  INTEL.busy = true;
+  intelMessage("Loading stored intelligence reports…");
+  try {
+    const payload = await api(withSession("/api/intelligence/reports"));
+    INTEL.reports = payload.reports || [];
+    INTEL.error = "";
+    INTEL.status = "";
+    renderIntel();
+  } catch (error) {
+    intelMessage(error.message, true);
+  } finally {
+    INTEL.busy = false;
+  }
+}
+
+function renderIntel() {
+  const status = $("#intelStatus");
+  const findings = $("#intelFindings");
+  const applyBox = $("#intelApply");
+  if (!status || !findings || !applyBox) return;
+  if (INTEL.error) {
+    status.textContent = INTEL.error;
+    findings.innerHTML = "";
+    applyBox.hidden = true;
+    return;
+  }
+  const research = INTEL.research;
+  const assembly = INTEL.assembly;
+  if (INTEL.reports.length && !assembly && !research) {
+    const rows = INTEL.reports.slice(0, 8).map((row) =>
+      `<div class="intel-row-item"><b>${esc(row.kind)}</b>` +
+      `<small>${esc(String(row.id || "").slice(-8))}</small></div>`).join("");
+    status.textContent = `${INTEL.reports.length} stored report(s).`;
+    findings.innerHTML = rows;
+    applyBox.hidden = true;
+    return;
+  }
+  if (!research && !assembly) {
+    status.textContent = INTEL.status || "No research run yet.";
+    findings.innerHTML = "";
+    applyBox.hidden = true;
+    return;
+  }
+  const lines = [];
+  if (research) {
+    const identity = research.resolved || {};
+    lines.push(`<div class="intel-row-item"><b>${esc(identity.name || identity.model_id || "unresolved")}</b>` +
+      `<small>${esc(research.identity_status || "unknown")}</small></div>`);
+    for (const conflict of (research.conflicts || []).slice(0, 4)) {
+      lines.push(`<div class="intel-row-item conflict"><b>${esc(conflict.path || "conflicting claim")}</b>` +
+        `<small>conflict · unresolved</small></div>`);
+    }
+  }
+  if (assembly) {
+    const hypotheses = (assembly.hypotheses || {}).hypotheses || [];
+    const blocked = (assembly.validation || {}).blocked || [];
+    lines.push(`<div class="intel-row-item"><b>${hypotheses.length} mechanism hypothesis(ies)</b>` +
+      `<small>unconfirmed</small></div>`);
+    lines.push(`<div class="intel-row-item"><b>Kinematics ${esc((assembly.kinematics || {}).status || "unknown")}</b>` +
+      `<small>${blocked.length ? esc(blocked[0]) : "validation clear"}</small></div>`);
+  }
+  const ops = (assembly?.spec_ops || []).filter((row) => row.review_required);
+  status.textContent = INTEL.status || (ops.length
+    ? `${ops.length} documented field(s) await review.`
+    : "Research complete; the current spec already matches the documented values.");
+  findings.innerHTML = lines.join("");
+  applyBox.hidden = !ops.length;
+  const note = $("#intelNote");
+  const check = $("#intelApproved");
+  if (note) note.value = "";
+  if (check) check.checked = false;
+  const rollback = $("#btnIntelRollback");
+  if (rollback) rollback.hidden = !INTEL.commitId;
+}
+
+async function applyIntelResearch() {
+  if (INTEL.busy || !INTEL.reportId) return;
+  if (!$("#intelApproved")?.checked) {
+    intelMessage("Check reviewed and approved before applying.", true);
+    return;
+  }
+  const note = ($("#intelNote")?.value || "").trim();
+  if (note.length < 8) {
+    intelMessage("An apply note of at least 8 characters is required.", true);
+    return;
+  }
+  INTEL.busy = true;
+  intelMessage("Applying reviewed documented fields…");
+  try {
+    const payload = await api("/api/intelligence/apply", {
+      id: INTEL.reportId, reviewed: true, approved: true, note,
+    });
+    INTEL.commitId = payload.intelligence_commit?.id || "";
+    applyState(payload);
+    INTEL.error = "";
+    INTEL.status = "";
+    renderIntel();
+    toast("documented fields applied");
+  } catch (error) {
+    intelMessage(error.message, true);
+  } finally {
+    INTEL.busy = false;
+  }
+}
+
+async function rollbackIntelResearch() {
+  if (INTEL.busy || !INTEL.commitId) return;
+  const note = "Revert the reviewed intelligence apply";
+  INTEL.busy = true;
+  intelMessage("Rolling back to the saved pre-apply specification…");
+  try {
+    const payload = await api("/api/intelligence/rollback", {
+      id: INTEL.commitId, approved: true, note,
+    });
+    applyState(payload);
+    INTEL.commitId = "";
+    INTEL.error = "";
+    INTEL.status = "";
+    renderIntel();
+    toast("intelligence apply rolled back");
+  } catch (error) {
+    intelMessage(error.message, true);
+  } finally {
+    INTEL.busy = false;
+  }
 }
 
 function renderDesignSwatches() {
@@ -729,12 +1579,37 @@ function renderDesignSwatches() {
 function renderDesignReferences() {
   const strip = $("#designRefStrip");
   if (!strip) return;
-  const images = CHAT.attachments || [];
-  strip.hidden = !images.length;
-  strip.innerHTML = images.map((url, index) => `<figure class="attachment">
-    <img src="${esc(url)}" alt="Reference image ${index + 1}">
-    <button data-remove-attachment="${index}" title="Remove reference">×</button>
-  </figure>`).join("");
+  if (!REFERENCE.loaded && !REFERENCE.loading && document.body) ensureReferences();
+  const items = REFERENCE.items || [];
+  strip.hidden = !items.length && !REFERENCE.loading;
+  if (!items.length) {
+    strip.innerHTML = REFERENCE.loading
+      ? `<div class="empty-note">Loading shared reference evidence…</div>`
+      : "";
+    return;
+  }
+  // Design Studio shows the same persisted evidence as Engineering.  The
+  // thumbnails are the stored assets, never invented previews, and the badges
+  // are the recorded view/projection/kind from the reference record.
+  strip.innerHTML = items.map((reference) => {
+    const thumb = reference.asset_id
+      ? `<img src="${esc(referenceAssetUrl(reference.id))}" alt="">`
+      : `<span class="design-ref-empty">no raster</span>`;
+    const measurements = (reference.measurement_ids || []).length;
+    return `<figure class="design-ref-card" data-design-reference="${esc(reference.id)}">
+      ${thumb}
+      <figcaption>
+        <b title="${esc(reference.title || "")}">${esc(reference.title || "Untitled reference")}</b>
+        <small>${esc(referenceLabel(reference.view))} · ${esc(referenceLabel(reference.projection))}</small>
+        <small>${measurements} measurement${measurements === 1 ? "" : "s"} · ${esc(referenceLabel(reference.kind))}</small>
+        <span class="design-ref-actions">
+          <button class="btn small" type="button" data-design-open-reference="${esc(reference.id)}" title="Open this evidence in Engineering">Inspect</button>
+          <button class="btn small ghost" type="button" data-design-replace-reference="${esc(reference.id)}" title="Replace the stored raster">Replace</button>
+          <button class="btn small danger" type="button" data-design-delete-reference="${esc(reference.id)}" title="Delete this reference record">Delete</button>
+        </span>
+      </figcaption>
+    </figure>`;
+  }).join("");
 }
 
 function renderDesignVariations() {
@@ -762,15 +1637,41 @@ function onDesignChange(event) {
     setField("dial.color", target.value);
     return;
   }
-  const select = target.closest?.("[data-design-path]");
-  if (select) setField(select.dataset.designPath, select.value);
+  const control = target.closest?.("[data-design-path]");
+  if (!control) return;
+  const path = control.dataset.designPath;
+  const field = designField(path);
+  const kind = control.dataset.designKind || field?.kind || "";
+  if (kind !== "num" && kind !== "int") {
+    setField(path, control.value);
+    return;
+  }
+  let value = Number(control.value);
+  if (!Number.isFinite(value)) { syncFormValues(); return; }
+  if (kind === "int") value = Math.round(value);
+  const min = control.min === "" || control.min === undefined
+    ? field?.min : Number(control.min);
+  const max = control.max === "" || control.max === undefined
+    ? field?.max : Number(control.max);
+  if (Number.isFinite(min)) value = Math.max(min, value);
+  if (Number.isFinite(max)) value = Math.min(max, value);
+  control.value = String(value);
+  setField(path, value);
 }
 
-function describeFromReference() {
+async function describeFromReference() {
   if (!CHAT.attachments.length) {
-    toast("attach a reference image first", true);
-    $("#designReference").click();
-    return;
+    const id = REFERENCE.selected || REFERENCE.items[0]?.id || "";
+    if (!id) {
+      toast("attach a reference image first", true);
+      $("#designReference").click();
+      return;
+    }
+    const attached = await attachStoredReferenceToChat(id);
+    if (!attached) {
+      toast("that stored reference has no readable image", true);
+      return;
+    }
   }
   sendChat([
     "Use the attached reference image as visual guidance for this design.",
@@ -888,6 +1789,7 @@ async function loadLibrary(force = false) {
       api("/api/starters"), api("/api/designs"),
     ]);
     LIBRARY.starters = starters.starters || [];
+    LIBRARY.benchmarks = starters.benchmarks || [];
     LIBRARY.designs = designs.designs || [];
     LIBRARY.loaded = true;
   } catch (error) {
@@ -909,27 +1811,13 @@ function visibleLibraryDesigns() {
 
 function renderMyDesigns() {
   const startersBox = $("#starterGallery");
+  const benchmarkBox = $("#benchmarkGallery");
   const grid = $("#designGrid");
   if (!startersBox || !grid) return;
   const inLibrary = document.body?.dataset?.workspace === "mydesigns";
   if (!LIBRARY.loaded && !LIBRARY.loading && inLibrary) loadLibrary();
   const designs = visibleLibraryDesigns();
-
-  const count = $("#designCount");
-  if (count) {
-    count.textContent = LIBRARY.loaded
-      ? `${designs.length} saved design${designs.length === 1 ? "" : "s"}`
-      : LIBRARY.loading ? "loading…" : "";
-  }
-
-  if (!LIBRARY.loaded && !LIBRARY.loading) {
-    startersBox.innerHTML = `<div class="empty-note">Open this workspace to load the starters.</div>`;
-  } else if (LIBRARY.loading && !LIBRARY.loaded) {
-    startersBox.innerHTML = `<div class="empty-note">Loading starters…</div>`;
-  } else if (LIBRARY.error) {
-    startersBox.innerHTML = `<div class="empty-note">Starters unavailable: ${esc(LIBRARY.error)}</div>`;
-  } else {
-    startersBox.innerHTML = LIBRARY.starters.map((starter) => `<article class="starter-card ${starter.default ? "is-default" : ""}">
+  const starterCard = (starter) => `<article class="starter-card ${starter.default ? "is-default" : ""}">
       ${starter.default ? `<span class="default-flag">default</span>` : ""}
       <div class="starter-art">${watchThumbSvg(starter.summary)}</div>
       <div class="starter-body">
@@ -943,7 +1831,39 @@ function renderMyDesigns() {
           <button class="btn small" data-library-brief="${esc(starter.id)}" title="Send this starter brief to the assistant">Brief</button>
         </div>
       </div>
-    </article>`).join("");
+    </article>`;
+
+  const count = $("#designCount");
+  if (count) {
+    count.textContent = LIBRARY.loaded
+      ? `${designs.length} saved design${designs.length === 1 ? "" : "s"}`
+      : LIBRARY.loading ? "loading…" : "";
+  }
+  const undo = $("#btnLibraryUndo");
+  if (undo) {
+    const target = String(LIBRARY.previousSession || "");
+    undo.hidden = !target || target === currentSession();
+    undo.title = target
+      ? `Return to ${LIBRARY.designs.find((row) => row.session_id === target)?.name || target}`
+      : "No previous design to return to";
+  }
+
+  if (!LIBRARY.loaded && !LIBRARY.loading) {
+    startersBox.innerHTML = `<div class="empty-note">Open this workspace to load the starters.</div>`;
+    if (benchmarkBox) benchmarkBox.innerHTML = "";
+  } else if (LIBRARY.loading && !LIBRARY.loaded) {
+    startersBox.innerHTML = `<div class="empty-note">Loading starters…</div>`;
+    if (benchmarkBox) benchmarkBox.innerHTML = `<div class="empty-note">Loading benchmarks…</div>`;
+  } else if (LIBRARY.error) {
+    startersBox.innerHTML = `<div class="empty-note">Starters unavailable: ${esc(LIBRARY.error)}</div>`;
+    if (benchmarkBox) benchmarkBox.innerHTML = "";
+  } else {
+    startersBox.innerHTML = LIBRARY.starters.map(starterCard).join("");
+    if (benchmarkBox) {
+      benchmarkBox.innerHTML = LIBRARY.benchmarks.length
+        ? LIBRARY.benchmarks.map(starterCard).join("")
+        : `<div class="empty-note">No advanced benchmarks available.</div>`;
+    }
   }
 
   if (!LIBRARY.loaded && !LIBRARY.loading) {
@@ -993,8 +1913,16 @@ function renderMyDesigns() {
   }).join("");
 }
 
-async function applyOpenedDesign(payload, message) {
+async function applyOpenedDesign(payload, message, previousSession = "") {
   if (!payload?.state) return;
+  // The design routes return the session id at the top level; a snapshot does
+  // not contain it.  Remember it before applying the state so revision fences
+  // reset for the new design and the Undo target is the one we actually left.
+  const nextSession = String(payload.session_id
+    || payload.state?.session?.session_id || payload.session?.session_id || "");
+  const previous = String(previousSession || "");
+  if (nextSession) rememberSession(nextSession);
+  if (previous && previous !== nextSession) LIBRARY.previousSession = previous;
   CHAT.prevSpec = null;
   CHAT.messages.push({ role: "assistant", lead: message });
   applyState(payload.state, { scene: true });
@@ -1014,12 +1942,14 @@ async function newDesign() {
 
 async function createDesignFromStarter(starterId) {
   if (!starterId || LIBRARY.busy) return;
+  const previousSession = currentSession();
   LIBRARY.busy = "create";
   setLoading(true, "creating a design");
   try {
     const payload = await api("/api/designs", { starter: starterId });
     await applyOpenedDesign(payload,
-      `Created ${payload.design?.name || "a new design"} from the ${starterId.replaceAll("-", " ")} starter. Every dimension is the canonical spec.`);
+      `Created ${payload.design?.name || "a new design"} from the ${starterId.replaceAll("-", " ")} starter. Every dimension is the canonical spec.`,
+      previousSession);
     toast(`created ${payload.design?.name || "design"}`);
   } catch (error) {
     toast(error.message, true);
@@ -1031,12 +1961,14 @@ async function createDesignFromStarter(starterId) {
 
 async function openDesignById(sessionId) {
   if (!sessionId || LIBRARY.busy) return;
+  const previousSession = currentSession();
   LIBRARY.busy = "open";
   setLoading(true, "opening the design");
   try {
     const payload = await api("/api/designs/open", { session_id: sessionId });
     await applyOpenedDesign(payload,
-      `Opened ${payload.design?.name || "design"}. The mesh is rebuilt from its specification.`);
+      `Opened ${payload.design?.name || "design"}. The mesh is rebuilt from its specification.`,
+      previousSession);
     toast(`opened ${payload.design?.name || "design"}`);
   } catch (error) {
     toast(error.message, true);
@@ -1046,14 +1978,38 @@ async function openDesignById(sessionId) {
   }
 }
 
+async function undoLibraryOpen() {
+  const target = String(LIBRARY.previousSession || "");
+  if (!target || target === currentSession() || LIBRARY.busy) return;
+  const previousSession = currentSession();
+  LIBRARY.busy = "undo-open";
+  setLoading(true, "returning to the previous design");
+  try {
+    const payload = await api("/api/designs/open", { session_id: target });
+    await applyOpenedDesign(payload,
+      `Returned to ${payload.design?.name || "the previous design"}. The current design remains in the library.`,
+      previousSession);
+    toast("returned to the previous design");
+  } catch (error) {
+    LIBRARY.previousSession = "";
+    toast(error.message, true);
+  } finally {
+    LIBRARY.busy = "";
+    setLoading(false);
+    renderMyDesigns();
+  }
+}
+
 async function duplicateDesignById(sessionId) {
   if (!sessionId || LIBRARY.busy) return;
+  const previousSession = currentSession();
   LIBRARY.busy = "duplicate";
   setLoading(true, "duplicating the design");
   try {
     const payload = await api("/api/designs/duplicate", { session_id: sessionId });
     await applyOpenedDesign(payload,
-      `Duplicated the design as ${payload.design?.name || "a copy"}. The copy has its own session and history.`);
+      `Duplicated the design as ${payload.design?.name || "a copy"}. The copy has its own session and history.`,
+      previousSession);
     toast("duplicated design");
   } catch (error) {
     toast(error.message, true);
@@ -1225,6 +2181,21 @@ function setProjectionMode(name) {
   }
 }
 
+function toggleMotionMode() {
+  const api = window.WatchCAD3D;
+  if (!api?.setMotion) {
+    toast("mechanism motion needs the 3D viewer", true);
+    return;
+  }
+  const next = !(api.getMotion?.()?.enabled ?? false);
+  api.setMotion(next);
+  const button = $("#btnMotion");
+  if (button) {
+    button.dataset.motion = next ? "on" : "off";
+    button.setAttribute?.("aria-pressed", String(next));
+  }
+}
+
 function toggleWireframeMode() {
   const api = window.WatchCAD3D;
   if (!api?.setWireframe) {
@@ -1391,6 +2362,8 @@ function renderCandidateDetail(candidate, result) {
       <td>${esc(row.id)}</td><td>${esc(row.detail)}</td>
       <td>${esc(row.provenance || "")}</td></tr>`).join("");
   const armed = DESIGN.pendingApply === candidate.id;
+  const rollback = DESIGN.rollback?.candidateId === candidate.id
+    ? DESIGN.rollback : null;
   const canApply = !stale && candidate.feasible && candidate.status === "ok"
     && Boolean(candidate.changes?.length);
   holder.innerHTML = `<div class="candidate-detail-head">
@@ -1422,9 +2395,34 @@ function renderCandidateDetail(candidate, result) {
         ${canApply ? "" : "disabled"}>${armed ? "Change selection" : "Apply…"}</button>
       ${armed ? `<button class="btn small primary" data-confirm-candidate="${esc(candidate.id)}">Confirm apply</button>
         <button class="btn small" data-cancel-apply="1">Cancel</button>` : ""}
-      <button class="btn small" data-undo-candidate="1">Undo last apply</button>
+      ${rollback
+        ? (rollback.armed
+          ? `<button class="btn small primary" data-confirm-rollback="1"
+               ${rollback.versionId && !rollback.busy ? "" : "disabled"}>Confirm rollback</button>
+             <button class="btn small" data-cancel-rollback="1">Cancel</button>`
+          : `<button class="btn small" data-arm-rollback="1"
+               ${rollback.versionId ? "" : "disabled"}>Rollback…</button>`)
+        : ""}
     </div>
-    <p class="design-note">Applying writes a new checked version through the validated variant pipeline. Undo restores the previous version; no candidate is applied without confirmation.</p>`;
+    ${rollback?.armed ? rollbackConfirmationMarkup(rollback) : ""}
+    ${rollback?.error ? `<p class="provenance failed">${esc(rollback.error)}</p>` : ""}
+    <p class="design-note">Applying writes a new checked version through the validated variant pipeline. Rollback restores the history version that matches the baseline checksum; no candidate is applied or rolled back without confirmation.</p>`;
+}
+
+function rollbackConfirmationMarkup(rollback) {
+  const rows = (rollback.changes || []).map((change) => `<tr>
+      <td><code>${esc(change.path)}</code></td>
+      <td>${esc(formatAgentValue(change.from))}</td>
+      <td>${esc(formatAgentValue(change.to))}</td></tr>`).join("")
+    || `<tr><td colspan="3">No recorded field changes.</td></tr>`;
+  return `<div class="rollback-confirm" role="group" aria-label="Confirm candidate rollback">
+    <div class="rollback-head"><b>Roll back ${esc(rollback.label || "candidate")}</b>
+      <span>version ${esc(rollback.versionId || "unavailable")}</span></div>
+    <p>Restore the checked version with checksum <code>${esc(rollback.baseline || "—")}</code>. The applied version was <code>${esc(rollback.applied || "—")}</code>.</p>
+    <table class="mini-table"><thead><tr><th>Field</th><th>Before</th><th>After</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+    <p class="provenance">Restoring commits a new revision; it does not rewrite history.</p>
+  </div>`;
 }
 
 function renderOptimisation() {
@@ -1506,6 +2504,7 @@ async function runOptimisation() {
   const token = ++DESIGN.optimiseToken;
   DESIGN.optimiseBusy = true;
   DESIGN.pendingApply = null;
+  DESIGN.rollback = null;
   const status = $("#optimiseStatus");
   if (status) status.textContent = `Solving and verifying ${budget} candidates…`;
   setLoading(true, "solving optimisation candidates");
@@ -1617,11 +2616,87 @@ async function applyCandidate(id) {
     DESIGN.selectedCandidate = id;
     clearCandidatePreview();
     renderOptimisation();
+    await prepareCandidateRollback(candidate, payload);
     const failed = Number(payload.verification?.fail ?? payload.summary?.fail ?? 0);
     toast(failed
-      ? `applied with ${failed} failing check(s); use Undo to roll back`
-      : `applied ${candidate.label} as a new version; Undo is available`);
+      ? `applied with ${failed} failing check(s); review Rollback before continuing`
+      : `applied ${candidate.label} as a new version; Rollback is available`);
   } catch (error) {
+    toast(error.message, true);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function prepareCandidateRollback(candidate, payload) {
+  const baseline = String(payload.before_checksum
+    || DESIGN.optimisation?.baseline_checksum || "");
+  DESIGN.rollback = {
+    candidateId: candidate.id,
+    label: candidate.label || candidate.id,
+    baseline,
+    applied: String(payload.after_checksum || ""),
+    // ``applied`` is the solver-produced diff and is the only place with the
+    // real pre-apply values.  ``changes`` is the requested blueprint and may
+    // only carry ``value``/``label``, so it cannot describe a rollback.
+    changes: (candidate.applied?.length ? candidate.applied : candidate.changes || [])
+      .map((change) => ({
+        path: change.path,
+        from: change.from,
+        to: change.to ?? change.value,
+      })),
+    versionId: "",
+    armed: false,
+    busy: false,
+    error: "",
+  };
+  try {
+    // The apply already captured its post-apply version.  Find the version in
+    // that history whose checksum is the pre-apply baseline; do not take a new
+    // snapshot, which would solve the spec again and produce a new checksum.
+    const history = await api("/api/agent/history");
+    const versions = history.history || [];
+    const match = versions.slice().reverse().find((version) =>
+      Boolean(baseline) && version.checksum === baseline);
+    if (match) DESIGN.rollback.versionId = String(match.id || "");
+    else DESIGN.rollback.error = "Baseline version was not found in history; rollback is unavailable.";
+  } catch (error) {
+    DESIGN.rollback.error = `Rollback lookup failed: ${error.message}`;
+  }
+  renderOptimisation();
+}
+
+function armCandidateRollback() {
+  const rollback = DESIGN.rollback;
+  if (!rollback?.versionId) {
+    toast(rollback?.error || "no baseline version is available", true);
+    return;
+  }
+  rollback.armed = true;
+  renderOptimisation();
+}
+
+async function confirmCandidateRollback() {
+  const rollback = DESIGN.rollback;
+  if (!rollback?.versionId || rollback.busy) return;
+  rollback.busy = true;
+  renderOptimisation();
+  setLoading(true, "restoring the baseline version");
+  try {
+    const state = await api("/api/agent/restore", { id: rollback.versionId });
+    applyState(state);
+    DESIGN.pendingApply = null;
+    DESIGN.rollback = null;
+    clearCandidatePreview();
+    CHAT.messages.push({ role: "assistant",
+      lead: `Rolled back ${rollback.label}. The baseline version was committed as a new revision.` });
+    renderChat();
+    renderOptimisation();
+    toast("rolled back the applied candidate");
+  } catch (error) {
+    rollback.busy = false;
+    rollback.error = `Rollback failed: ${error.message}`;
+    renderOptimisation();
     toast(error.message, true);
   } finally {
     setLoading(false);
@@ -2449,7 +3524,7 @@ function renderFacts() {
   $("#facts").innerHTML = rows
     .map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
 
-  const report = (STATE.report || []).slice(-7);
+  const report = Array.isArray(STATE.report) ? STATE.report.slice(-7) : [];
   $("#why").innerHTML = report.length
     ? report.map((row) => {
         let value = row.value;
@@ -3079,12 +4154,9 @@ function attachImages(event) {
 }
 
 /* --------------------------------------------------------------- settings */
-async function toggleSettings() {
-  CHAT.settingsOpen = !CHAT.settingsOpen;
+async function loadSettings() {
   const box = $("#settingsBox");
   if (!box) return;
-  box.hidden = !CHAT.settingsOpen;
-  if (!CHAT.settingsOpen) return;
   try {
     const data = await api("/api/settings");
     const settings = data.settings || {};
@@ -3107,6 +4179,21 @@ async function toggleSettings() {
   } catch (error) {
     toast(error.message, true);
   }
+}
+
+/* Kept for keyboard shortcuts, the smoke harness and the rail shortcut.  It
+   now navigates to the standalone page instead of toggling a drawer box. */
+async function toggleSettings() {
+  const current = String(document.body?.dataset?.workspace || "");
+  if (current === "settings") {
+    setWorkspace(WORKSPACE.previous || "design");
+    CHAT.settingsOpen = false;
+    const box = $("#settingsBox");
+    if (box) box.hidden = true;
+    return;
+  }
+  setWorkspace("settings");
+  await loadSettings();
 }
 
 async function saveSettings() {
@@ -4223,7 +5310,8 @@ function renderVerificationDock() {
 
 /* ------------------------------------------------------- references */
 const REFERENCE_VIEW_FALLBACK = ["front", "rear", "left", "right", "top",
-  "bottom", "perspective", "close_up", "macro", "section", "other"];
+  "bottom", "side", "movement", "perspective", "close_up", "macro", "section",
+  "custom", "other"];
 const REFERENCE_PROJECTION_FALLBACK = ["orthographic", "perspective", "unknown"];
 const REFERENCE_KIND_FALLBACK = ["image", "technical_drawing", "dimensioned_pdf",
   "3d_scan", "reference_render", "measurement_sheet", "other"];
@@ -4420,6 +5508,53 @@ function renderReferenceCompare() {
   </div>`;
 }
 
+function renderReferenceReview() {
+  if (REFERENCE.busy === "proposal" || REFERENCE.busy === "refine") {
+    return `<div class="empty-note">${REFERENCE.busy === "refine"
+      ? "Running the bounded, deterministic refinement…"
+      : "Building an explicit spec diff from the recorded measurements…"}</div>`;
+  }
+  const report = REFERENCE.review;
+  if (!report) {
+    return `<div class="empty-note">No proposal yet. Compare first, then build a review-only diff. Refinement is bounded and never writes the spec.</div>`;
+  }
+  const currentChecksum = STATE?.spec?.data?.derived?.checksum || "";
+  const baseline = String(report.baseline?.checksum || report.checksum || "");
+  const stale = Boolean(baseline && currentChecksum && baseline !== currentChecksum);
+  const ops = (report.ops || report.diff || []).map((op) => `<tr>
+      <td><code>${esc(op.path || op.target || "—")}</code></td>
+      <td>${esc(metric(op.from))}</td>
+      <td><b>${esc(metric(op.to ?? op.value))}</b></td>
+      <td>${esc(op.measurement_id || "reviewed evidence")}</td></tr>`).join("")
+    || `<tr><td colspan="4">No applicable operations.</td></tr>`;
+  const blocked = [...(report.blocked || []), ...(report.not_applied || [])]
+    .map((item) => `<li>${esc(item.target || item.path || "item")} — ${esc(item.reason || "not applied")}</li>`).join("");
+  const refinement = report.kind === "refinement"
+    ? `<div class="ref-stats">
+        <div><b>${metric((report.baseline?.score ?? 0) * 100, 2)}%</b><span>baseline deviation</span></div>
+        <div><b>${metric((report.best?.score ?? 0) * 100, 2)}%</b><span>best deviation</span></div>
+        <div><b>${metric((report.best?.improvement ?? 0) * 100, 2)}%</b><span>improvement</span></div>
+        <div><b>${metric(report.iterations, 0)}/${metric(report.max_iterations, 0)}</b><span>iterations</span></div>
+      </div>`
+    : "";
+  const canCommit = Boolean((report.ops || []).length) && !stale;
+  return `<div class="ref-review ${stale ? "stale" : ""}">
+    <div class="ref-compare-head">
+      <b>${esc(report.label || report.kind || "Review proposal")}</b>
+      <span class="provenance">${esc(report.id || "")} · rev ${esc(metric(report.revision, 0))}</span>
+    </div>
+    ${refinement}
+    ${stale ? `<p class="ref-note ref-error">The design changed since this report was generated. Build a fresh proposal before committing.</p>` : ""}
+    <table class="ref-table"><thead><tr><th>Field</th><th>Before</th><th>After</th><th>Evidence</th></tr></thead><tbody>${ops}</tbody></table>
+    ${blocked ? `<div class="ref-limits-block"><b>Not applied</b><ul class="ref-limits">${blocked}</ul></div>` : ""}
+    <p class="ref-note">This report is review-only. Commit requires your explicit checkbox and a matching revision; pixels never write the spec silently.</p>
+    <label class="ref-review-check"><input type="checkbox" data-reference-review-check ${REFERENCE.reviewed ? "checked" : ""}>
+      I reviewed the before/after diff above</label>
+    <button class="btn small primary" type="button" data-reference-commit="${esc(report.id || "")}"
+      ${canCommit && REFERENCE.reviewed && !REFERENCE.busy ? "" : "disabled"}>Commit reviewed changes</button>
+  </div>`;
+}
+
 function renderReferenceDetail() {
   const holder = $("#referenceDetail");
   if (!holder) return;
@@ -4442,17 +5577,26 @@ function renderReferenceDetail() {
   const preview = reference.asset_id
     ? `<img class="ref-preview-img" src="${esc(referenceAssetUrl(reference.id))}" alt="Reference ${esc(reference.title || "")}">`
     : `<div class="ref-preview-empty">No raster attached to this record.</div>`;
-  const calibrationRows = calibrations.map((item) => `<div class="ref-cal">
+  const calibrationRows = calibrations.map((item) => {
+    const isHomography = item.type === "homography";
+    const detail = isHomography
+      ? `<span>Type</span><b>four-point homography</b>
+         <span>Fit RMS</span><b>${metric(item.rms_error, 3)} px</b>
+         <span>Plane</span><b>${esc(item.plane_units || "mm")} → ${esc(item.image_units || "px")}</b>`
+      : `<span>Scale</span><b>${metric(item.scale_mm_per_px, 6)} mm/px</b>
+         <span>±</span><b>${metric(item.uncertainty_mm_per_px, 6)} mm/px</b>
+         <span>Projection</span><b>${esc(referenceLabel(item.projection || reference.projection))}</b>`;
+    return `<div class="ref-cal">
       <div class="ref-cal-head"><b>${esc(item.type || "calibration")}</b>
-        <span class="ref-flag ${item.linear_scale_valid ? "good" : ""}">${item.linear_scale_valid ? "linear" : "approximate"}</span></div>
+        <span class="ref-flag ${!isHomography && item.linear_scale_valid ? "good" : ""}">${isHomography ? "projective" : item.linear_scale_valid ? "linear" : "approximate"}</span></div>
       <div class="ref-measure-grid">
-        <span>Scale</span><b>${metric(item.scale_mm_per_px, 6)} mm/px</b>
+        ${detail}
         <span>Confidence</span><b>${metric((item.confidence || 0) * 100, 0)}%</b>
-        <span>Projection</span><b>${esc(referenceLabel(item.projection || reference.projection))}</b>
         <span>Method</span><b>${esc(item.method || "—")}</b>
       </div>
       ${item.notes ? `<p class="ref-note">${esc(item.notes)}</p>` : ""}
-    </div>`).join("");
+    </div>`;
+  }).join("");
   holder.innerHTML = `
     <div class="ref-preview">
       ${preview}
@@ -4468,7 +5612,10 @@ function renderReferenceDetail() {
       <label class="ref-field">View <select name="view">${referenceOptions(views, reference.view)}</select></label>
       <label class="ref-field">Projection <select name="projection">${referenceOptions(projections, reference.projection)}</select></label>
       <label class="ref-field">Kind <select name="kind">${referenceOptions(kinds, reference.kind)}</select></label>
-      <label class="ref-field wide">Components <input name="components" list="referenceComponents" value="${esc((reference.components || []).join(", "))}" placeholder="case, crown, hands"></label>
+      <label class="ref-field wide">Components
+        <select name="components" multiple size="4" aria-label="Components shown in this reference">${componentOptions(reference.components || [], true)}</select>
+        <small class="ref-field-help">Select from the live component tree. Leave empty for an unassigned reference.</small>
+      </label>
       <div class="ref-form-actions">
         <button class="btn small primary" type="submit">Save metadata</button>
         <button class="btn small danger" type="button" data-reference-delete="${esc(reference.id)}">Delete record</button>
@@ -4485,6 +5632,19 @@ function renderReferenceDetail() {
         <label class="ref-field">Pixel ± px <input name="pixel_uncertainty_px" type="number" step="0.1" min="0" value="0.5"></label>
         <div class="ref-form-actions"><button class="btn small" type="submit">Record calibration</button></div>
       </form>
+      <form class="ref-form" data-reference-form="homography" data-reference-id="${esc(reference.id)}">
+        <label class="ref-field wide">Four-point homography <small class="ref-field-help">Four known plane points (mm) and their image pixels, in the same order. A projective transform stays advisory.</small></label>
+        <label class="ref-field">Plane 1 x,y <input name="p0" value="0,0" required></label>
+        <label class="ref-field">Image 1 x,y <input name="i0" placeholder="120,140" required></label>
+        <label class="ref-field">Plane 2 x,y <input name="p1" value="1,0" required></label>
+        <label class="ref-field">Image 2 x,y <input name="i1" placeholder="820,140" required></label>
+        <label class="ref-field">Plane 3 x,y <input name="p2" value="1,1" required></label>
+        <label class="ref-field">Image 3 x,y <input name="i2" placeholder="820,740" required></label>
+        <label class="ref-field">Plane 4 x,y <input name="p3" value="0,1" required></label>
+        <label class="ref-field">Image 4 x,y <input name="i3" placeholder="120,740" required></label>
+        <label class="ref-field">Confidence <input name="confidence" type="number" step="0.01" min="0" max="1" value="0.6"></label>
+        <div class="ref-form-actions"><button class="btn small" type="submit">Record homography</button></div>
+      </form>
       <div class="ref-cal-list">${calibrationRows || `<div class="empty-note">No calibration recorded.</div>`}</div>
     </section>
 
@@ -4498,7 +5658,7 @@ function renderReferenceDetail() {
         <label class="ref-field">± mm <input name="plus_minus_mm" type="number" step="0.001" min="0"></label>
         <label class="ref-field">Confidence <input name="confidence" type="number" step="0.01" min="0" max="1" value="0.8" title="Declared confidence, 0–1; evidence caps are enforced by the backend"></label>
         <label class="ref-field">Provenance <select name="provenance">${referenceOptions(MEASUREMENT_PROVENANCE_FALLBACK, "direct_measurement", PROVENANCE_LABELS)}</select></label>
-        <label class="ref-field">Component <input name="component" list="referenceComponents" placeholder="case"></label>
+        <label class="ref-field">Component <select name="component">${componentOptions(measurements[0]?.component || "")}</select></label>
         <label class="ref-field wide">Note <input name="note" placeholder="optional provenance note"></label>
         <div class="ref-form-actions"><button class="btn small" type="submit">Record measurement</button></div>
       </form>
@@ -4511,8 +5671,17 @@ function renderReferenceDetail() {
       <div class="ref-form-actions">
         <button class="btn small primary" type="button" data-reference-compare="${esc(reference.id)}"
           ${REFERENCE.busy === "compare" ? "disabled" : ""}>${REFERENCE.busy === "compare" ? "Comparing…" : "Compare to current model"}</button>
+        <button class="btn small" type="button" data-reference-review="proposal" data-reference-id="${esc(reference.id)}"
+          ${REFERENCE.busy ? "disabled" : ""}>${REFERENCE.busy === "proposal" ? "Building…" : "Build review proposal"}</button>
+        <button class="btn small" type="button" data-reference-review="refine" data-reference-id="${esc(reference.id)}"
+          ${REFERENCE.busy ? "disabled" : ""} title="Bounded deterministic refinement; still requires explicit review">${REFERENCE.busy === "refine" ? "Refining…" : "Refine within budget"}</button>
       </div>
       <div class="ref-compare-holder">${renderReferenceCompare()}</div>
+    </section>
+
+    <section class="ref-section">
+      <div class="ref-section-head"><h3>Proposal review</h3><span>explicit commit only</span></div>
+      <div class="ref-review-holder">${renderReferenceReview()}</div>
     </section>`;
 }
 
@@ -4540,6 +5709,7 @@ async function loadReferences(force = false) {
     REFERENCE.loading = false;
   }
   renderReferences();
+  renderDesignReferences();
   if (REFERENCE.selected) await openReference(REFERENCE.selected);
 }
 
@@ -4550,6 +5720,8 @@ async function openReference(id) {
   REFERENCE.detailError = "";
   REFERENCE.compare = null;
   REFERENCE.proposals = {};
+  REFERENCE.review = null;
+  REFERENCE.reviewed = false;
   renderReferences();
   try {
     const [data, evidence] = await Promise.all([
@@ -4592,6 +5764,7 @@ async function refreshReference(id) {
     REFERENCE.detailError = error.message;
   }
   renderReferences();
+  renderDesignReferences();
 }
 
 function ensureReferences() {
@@ -4600,43 +5773,1369 @@ function ensureReferences() {
   if (!REFERENCE.loaded && !REFERENCE.loading) loadReferences();
 }
 
+/* ------------------------------------------- reverse engineering workbench */
+const RE_IMPLEMENTED_STAGES = new Set([
+  "project", "references", "metrology", "features", "geometry",
+  "components", "mechanics", "validation", "commit",
+]);
+
+function reverseValue(value) {
+  if (value === null || value === undefined || value === "") return "unknown";
+  if (typeof value === "boolean") return value ? "yes" : "no";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function reverseFormValue(form, name) {
+  const field = form?.querySelector?.(`[name="${name}"]`);
+  return String(field?.value || "").trim();
+}
+
+function renderReverseStatus() {
+  const status = $("#reverseToolStatus");
+  const projectStatus = $("#reverseProjectStatus");
+  if (status) {
+    status.textContent = RE.error || RE.busy
+      || (RE.loaded
+        ? `${RE.commits.filter((item) => item.kind === "re_commit"
+          || item.kind === "re_geometry_commit").length} reviewed commit(s) · explicit approval only`
+        : "Evidence only · project not loaded");
+    status.classList.toggle("bad", Boolean(RE.error));
+  }
+  if (projectStatus) {
+    const counts = RE.workflow?.evidence_counts;
+    projectStatus.textContent = RE.error || RE.busy
+      || (counts
+        ? `${counts.assets} asset(s) · ${counts.measurements} measurement(s)`
+        : "");
+    projectStatus.classList.toggle("bad", Boolean(RE.error));
+  }
+}
+
+function renderReverse() {
+  renderReverseWorkflow();
+  renderReverseProjectForm();
+  renderReverseEvidence();
+  renderReverseDisagreements();
+  renderReverseCanonical();
+  renderReverseFeatures();
+  renderReverseGeometry();
+  renderReverseMechanics();
+  renderReverseValidation();
+  renderReverseStatus();
+}
+
+function reverseStageLabel(status) {
+  const labels = {
+    not_started: "Not started",
+    in_progress: "In progress",
+    complete: "Complete",
+    blocked: "Blocked",
+  };
+  return labels[status] || "Unknown";
+}
+
+function reverseStageClass(status) {
+  const classes = {
+    not_started: "dim", in_progress: "info", complete: "good", blocked: "bad",
+  };
+  return classes[status] || "dim";
+}
+
+function renderReverseWorkflow() {
+  const holder = $("#reverseWorkflow");
+  if (!holder) return;
+  if (!RE.workflow) {
+    holder.innerHTML = `<div class="empty-note">${
+      esc(RE.error || (RE.loading ? "Loading workflow…" : "No project loaded."))}</div>`;
+    return;
+  }
+  const cards = (RE.workflow.stages || []).map((stage) => {
+    const implemented = (RE.workflow.implemented || []).includes(stage.id);
+    const note = stage.note || (implemented ? "" : "Planned for a later phase.");
+    return `<article class="reverse-stage${stage.current ? " current" : ""}"${
+      stage.current ? ' aria-current="step"' : ""}>
+      <div class="reverse-stage-head">
+        <b>${esc(stage.label)}</b>
+        <span class="chip ${reverseStageClass(stage.status)}">${esc(reverseStageLabel(stage.status))}</span>
+      </div>
+      <p>${esc(note || "Available in the shared evidence system.")}</p>
+    </article>`;
+  }).join("");
+  holder.innerHTML = `<ol class="reverse-stage-list">${cards}</ol>`;
+}
+
+function populateReverseProjectForm() {
+  const project = RE.project || {};
+  const title = $("#reverseProjectTitle");
+  if (title) title.value = String(project.title || "");
+  const scope = $("#reverseProjectScope");
+  if (scope) scope.value = String(project.subject_scope || "combined");
+  const subject = $("#reversePhysicalSubject");
+  if (subject) subject.value = String(project.physical_subject || "");
+  const goal = $("#reverseProjectGoal");
+  if (goal) goal.value = String(project.goal || "");
+
+  const stage = $("#reverseProjectStage");
+  if (stage) {
+    const stages = RE.workflow?.stages || [];
+    stage.innerHTML = stages.map((item) => {
+      const implemented = RE_IMPLEMENTED_STAGES.has(item.id);
+      const selected = item.id === (project.stage || RE.workflow?.current || "project");
+      return `<option value="${esc(item.id)}"${selected ? " selected" : ""}${
+        implemented ? "" : " disabled"}>${esc(item.label)}${
+        implemented ? "" : " · later phase"}</option>`;
+    }).join("") || `<option value="project">Project</option>`;
+  }
+
+  const components = $("#reverseAssetComponents");
+  if (components) {
+    const selected = new Set();
+    if (typeof components.selectedOptions !== "undefined") {
+      for (const option of components.selectedOptions) selected.add(option.value);
+    }
+    const choices = (RE.components.length ? RE.components : (TREE.components || []))
+      .map((component) => ({
+        id: String(component.id || ""),
+        label: String(component.label || component.id || ""),
+      })).filter((item) => item.id);
+    components.innerHTML = choices.map((item) =>
+      `<option value="${esc(item.id)}"${selected.has(item.id) ? " selected" : ""}>${
+        esc(item.label)}</option>`).join("")
+      || `<option value="" disabled>No components loaded</option>`;
+  }
+}
+
+function renderReverseProjectForm() {
+  // Values are populated only on load so a render never overwrites typing.
+  renderReverseStatus();
+}
+
+function renderReverseEvidence() {
+  const holder = $("#reverseEvidenceSummary");
+  if (!holder) return;
+  if (!RE.evidence) {
+    holder.innerHTML = `<div class="empty-note">${
+      esc(RE.error || (RE.loading ? "Loading evidence…" : "No project loaded."))}</div>`;
+    return;
+  }
+  const evidence = RE.evidence;
+  const counts = RE.workflow?.evidence_counts || {};
+  const referencesByAsset = new Map((evidence.references || [])
+    .filter((item) => item.asset_id).map((item) => [item.asset_id, item]));
+  const media = (RE.media || []).slice(0, 6).map((report) => {
+    const frames = Array.isArray(report.frames) ? report.frames : [];
+    const stamps = frames.map((item) => {
+      const value = Number(item.timestamp_s);
+      return Number.isFinite(value) ? `${value.toFixed(2)}s` : reverseValue(item.timestamp_s);
+    }).join(", ");
+    const text = report.text || {};
+    const mediaKind = report.media_kind || report.kind || "media";
+    const imageCount = report.image_extracted ? (frames.length || 1) : 0;
+    const textFact = mediaKind === "pdf"
+      ? `<dt>Text</dt><dd>${esc(text.status || "unknown")} · ${esc(reverseValue(text.char_count))} char(s)</dd>`
+      : "";
+    return `<article class="reverse-asset">
+      <div class="reverse-asset-head">
+        <b title="${esc(report.filename || "")}">${esc(report.filename || "media")}</b>
+        <span class="chip info">${esc(mediaKind)}</span>
+        <span class="chip ${report.image_extracted ? "good" : "warn"}">${esc(
+          report.image_extracted ? `${imageCount} image(s)` : "no image")}</span>
+      </div>
+      <dl class="facts">
+        <dt>Source</dt><dd>${esc(report.filename || "media")}</dd>
+        <dt>Frames</dt><dd>${frames.length}</dd>
+        <dt>Timestamps</dt><dd>${esc(stamps || "n/a")}</dd>
+        ${textFact}
+        <dt>Confidence cap</dt><dd>${esc(reverseValue(report.confidence_cap))}</dd>
+      </dl>
+    </article>`;
+  }).join("");
+  const assets = (evidence.assets || []).map((asset) => {
+    const meta = asset.metadata || {};
+    const reference = referencesByAsset.get(asset.id);
+    const transform = meta.transform_known
+      ? (Array.isArray(meta.transform) ? "4×4 matrix stored" : "explicit")
+      : "unknown";
+    const hierarchy = Array.isArray(meta.hierarchy) ? meta.hierarchy.length : 0;
+    const components = (meta.components || []).join(", ") || "unassigned";
+    return `<article class="reverse-asset">
+      <div class="reverse-asset-head">
+        <b title="${esc(asset.filename || "")}">${esc(asset.filename || "unnamed asset")}</b>
+        <span class="chip info">${esc(meta.kind || "other")}</span>
+        <span class="chip">${esc(meta.geometry_role || "unknown role")}</span>
+      </div>
+      <dl class="facts">
+        <dt>Units</dt><dd>${esc(reverseValue(meta.units))}</dd>
+        <dt>Frame</dt><dd>${esc(reverseValue(meta.coordinate_system))}</dd>
+        <dt>Transform</dt><dd>${esc(transform)}</dd>
+        <dt>Hierarchy</dt><dd>${hierarchy} node(s)</dd>
+        <dt>Components</dt><dd>${esc(components)}</dd>
+        <dt>Source</dt><dd>${esc(reverseValue(meta.source || asset.source))}</dd>
+        <dt>Parametric</dt><dd>${meta.parametric ? "yes" : "no"}</dd>
+        <dt>Manufacturing ready</dt><dd>${meta.manufacturing_ready ? "yes" : "no"}</dd>
+      </dl>
+      <form class="reverse-inline-form" data-re-asset-form data-re-asset-id="${esc(asset.id)}">
+        <label>Units <input name="units" maxlength="40" value="${esc(reverseValue(meta.units) === "unknown" ? "" : meta.units)}"></label>
+        <label>Frame <input name="coordinate_system" maxlength="80" value="${esc(reverseValue(meta.coordinate_system) === "unknown" ? "" : meta.coordinate_system)}"></label>
+        <label>Source <input name="source" maxlength="240" value="${esc(meta.source || "")}"></label>
+        <button class="btn small ghost" type="button" data-re-save-asset="${esc(asset.id)}">Save provenance</button>
+      </form>
+      ${reference ? `<button class="btn small ghost" type="button" data-re-open-reference="${esc(reference.id)}">Open calibration & metrology</button>` : ""}
+    </article>`;
+  }).join("");
+
+  holder.innerHTML = `<div class="reverse-counts">
+      <span class="chip">${Number(counts.assets || 0)} asset(s)</span>
+      <span class="chip">${Number(counts.references || 0)} reference(s)</span>
+      <span class="chip">${Number(counts.calibrations || 0)} calibration(s)</span>
+      <span class="chip">${Number(counts.measurements || 0)} measurement(s)</span>
+    </div>
+    ${media}
+    ${assets || `<div class="empty-note">No assets ingested yet. Photographs, drawings, PDFs and scanned meshes are stored as evidence, never as canonical geometry.</div>`}`;
+}
+
+function renderReverseDisagreements() {
+  const holder = $("#reverseDisagreements");
+  if (!holder) return;
+  if (!RE.disagreements) {
+    holder.innerHTML = `<div class="empty-note">${
+      esc(RE.error || (RE.loading ? "Loading measurements…" : "No project loaded."))}</div>`;
+    return;
+  }
+  const disagreements = RE.disagreements.disagreements || [];
+  if (!disagreements.length) {
+    holder.innerHTML = `<div class="empty-note">No unresolved measurement conflicts. ${
+      Number(RE.workflow?.evidence_counts?.measurements || 0)
+        ? "All recorded values agree within their evidence classes."
+        : "Add a calibration or measurement in the existing metrology tools."}</div>`;
+    return;
+  }
+  holder.innerHTML = disagreements.map((item) => {
+    const rows = (item.measurements || []).map((row) => {
+      const uncertainty = row.uncertainty || {};
+      const bounds = uncertainty.lower_mm !== undefined || uncertainty.upper_mm !== undefined
+        ? `${reverseValue(uncertainty.lower_mm)} … ${reverseValue(uncertainty.upper_mm)} mm`
+        : reverseValue(uncertainty.plus_minus_mm) === "unknown"
+          ? "unknown" : `±${reverseValue(uncertainty.plus_minus_mm)} mm`;
+      return `<div class="reverse-measurement">
+        <div class="reverse-measurement-head">
+          <b>${esc(reverseValue(row.value))} ${esc(row.unit || "mm")}</b>
+          <span class="chip ${row.status === "measured" ? "good" : "warn"}">${esc(row.status || "unknown")}</span>
+        </div>
+        <div class="reverse-measurement-meta">
+          ${esc(row.method || "method unknown")} · ${esc(reverseValue(row.component) === "unknown" ? "component unknown" : row.component)} ·
+          confidence ${esc(reverseValue(row.confidence))} · ${esc(bounds)}<br>
+          reference ${esc(reverseValue(row.reference_id))}
+        </div>
+      </div>`;
+    }).join("");
+    return `<article class="reverse-disagreement">
+      <div class="reverse-stage-head">
+        <b>${esc(item.target)}</b>
+        <span class="chip bad">Unresolved</span>
+      </div>
+      <p class="reverse-hint">${esc((item.reasons || []).join(" · "))}. No value is selected or averaged.</p>
+      ${rows}
+      <form class="reverse-inline-form" data-re-measurement-form>
+        <label>Measurement
+          <select name="measurement_id">
+            ${(item.measurements || []).map((row, index) => `<option value="${esc(row.id)}">${esc(`${reverseValue(row.value)} ${row.unit || "mm"} · ${row.status || "unknown"} (#${index + 1})`)}</option>`).join("")}
+          </select>
+        </label>
+        <label>Corrected value <input name="value" type="number" step="any" placeholder="${esc(reverseValue(item.min_value))}"></label>
+        <label>Method <input name="method" maxlength="240" placeholder="Calliper reading, corrected"></label>
+        <label>Status
+          <select name="status">
+            <option value="">keep current status</option>
+            ${["measured", "image_extracted", "documented", "inferred", "unknown"]
+              .map((value) => `<option value="${value}">${value}</option>`).join("")}
+          </select>
+        </label>
+        <label class="reverse-check"><input name="retire_value" type="checkbox"> retire this observation (status unknown)</label>
+        <label>Correction note <input name="note" maxlength="400" placeholder="Why this record was corrected or superseded"></label>
+        <button class="btn small ghost" type="button" data-re-correct-measurement="${esc(item.measurements?.[0]?.id || "")}">Apply correction</button>
+      </form>
+    </article>`;
+  }).join("");
+}
+
+function renderReverseCanonical() {
+  const holder = $("#reverseCanonical");
+  if (!holder) return;
+  const canonical = RE.canonical;
+  if (!canonical) {
+    holder.innerHTML = `<div class="empty-note">${
+      esc(RE.error || (RE.loading ? "Loading binding…" : "No project loaded."))}</div>`;
+    return;
+  }
+  const scopes = Object.entries(canonical.component_scope || {});
+  const values = Object.entries(canonical.current_values || {});
+  holder.innerHTML = `<dl class="facts">
+      <dt>Session</dt><dd>${esc(canonical.design_session || "unknown")}</dd>
+      <dt>Project</dt><dd>${esc(canonical.project_id || "none")}</dd>
+      <dt>Revision</dt><dd>${esc(reverseValue(canonical.revision))}</dd>
+      <dt>Checksum</dt><dd>${esc(canonical.checksum || "unknown")}</dd>
+      <dt>Components</dt><dd>${scopes.length} in scope</dd>
+      <dt>Mutated</dt><dd>${canonical.canonical_mutation_performed ? "yes" : "no"}</dd>
+    </dl>
+    <p class="reverse-hint">${esc(canonical.note || "")}</p>
+    <details class="reverse-values">
+      <summary>${values.length} canonical field(s) visible</summary>
+      <dl class="facts">${values.slice(0, 20).map(([path, value]) =>
+        `<dt>${esc(path)}</dt><dd>${esc(reverseValue(value))}</dd>`).join("")}</dl>
+    </details>`;
+}
+
+function reverseStatusChip(status) {
+  const text = reverseValue(status);
+  const cls = ["pass", "complete", "succeeded", "validated", "user_confirmed",
+    "accepted", "corrected", "observed", "measured"]
+    .includes(String(status)) ? "good"
+    : ["pending", "needs_review", "queued", "running", "in_progress", "estimated",
+      "inferred", "reviewed"].includes(String(status)) ? "info"
+      : ["blocked", "failed", "rejected", "unknown", "cancelled"].includes(String(status))
+        ? "bad" : "";
+  return `<span class="chip ${cls}">${esc(text)}</span>`;
+}
+
+function reverseOptions(items, selected = "", empty = "None available") {
+  const rows = (items || []).map((item) => ({
+    value: String(item.value ?? ""),
+    label: String(item.label ?? item.value ?? ""),
+  }));
+  if (!rows.length) return `<option value="">${esc(empty)}</option>`;
+  const chosen = String(selected || "");
+  return rows.map((item) => `<option value="${esc(item.value)}"${
+    item.value === chosen ? " selected" : ""}>${esc(item.label)}</option>`).join("");
+}
+
+function reverseSetOptions(id, items, selected, empty) {
+  const node = $(`#${id}`);
+  if (!node) return;
+  node.innerHTML = reverseOptions(items, selected, empty);
+}
+
+function reverseSelected(id, fallback = "") {
+  const node = $(`#${id}`);
+  const value = String(node?.value || "");
+  if (value) return value;
+  const option = node?.options?.[0];
+  return String(option?.value || fallback);
+}
+
+function reverseSelectedValues(id) {
+  const node = $(`#${id}`);
+  if (!node?.selectedOptions) return [];
+  return [...node.selectedOptions]
+    .map((option) => String(option.value || ""))
+    .filter(Boolean);
+}
+
+function reverseChecked(id) {
+  return Boolean($(`#${id}`)?.checked);
+}
+
+function reverseInput(id, fallback = "") {
+  return String($(`#${id}`)?.value || "").trim() || fallback;
+}
+
+function reverseJsonInput(id, label) {
+  const raw = String($(`#${id}`)?.value || "").trim();
+  if (!raw) return [];
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch {
+    throw new Error(`${label} must be valid JSON`);
+  }
+  if (!Array.isArray(parsed)) throw new Error(`${label} must be a JSON array`);
+  return parsed;
+}
+
+function reverseReferenceOptions() {
+  return (RE.evidence?.references || []).map((item, index) => ({
+    value: String(item.id || ""),
+    label: `${item.title || `reference ${index + 1}`} · ${item.view || "unknown view"}`,
+  })).filter((item) => item.value);
+}
+
+function reverseComponentOptions() {
+  const rows = (RE.components.length ? RE.components : (TREE.components || []));
+  return rows.map((item) => ({
+    value: String(item.id || ""),
+    label: String(item.label || item.id || ""),
+  })).filter((item) => item.value);
+}
+
+function reverseMeasurementOptions() {
+  return (RE.evidence?.measurements || []).map((item, index) => ({
+    value: String(item.id || ""),
+    label: `${item.target || "target"} · ${reverseValue(item.value)} ${item.unit || "mm"} (${
+      item.status || "unknown"})${item.id ? "" : ` #${index + 1}`}`,
+  })).filter((item) => item.value);
+}
+
+function reverseLatest(kind, from = RE.plans) {
+  const rows = (from || []).filter((item) => item?.kind === kind);
+  rows.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+  return rows[0] || null;
+}
+
+function reverseDetailRows(rows) {
+  return (rows || []).map((item) => {
+    const key = String(item.path || item.target || item.code || item.label || "item");
+    const value = reverseValue(item.proposed ?? item.to ?? item.value
+      ?? item.status ?? item.current ?? item.reason ?? item.count);
+    return `<div class="reverse-detail-row"><b>${esc(key)}</b><span>${esc(value)}</span></div>`;
+  }).join("");
+}
+
+function renderReverseFeatures() {
+  reverseSetOptions("reverseFeatureReference", reverseReferenceOptions(),
+    reverseSelected("reverseFeatureReference"), "No reference raster ingested");
+  reverseSetOptions("reverseVisionAdapter", (RE.adapters || []).map((item) => ({
+    value: item.name, label: `${item.name} · ${item.description || ""}`,
+  })), reverseSelected("reverseVisionAdapter", "deterministic"), "No adapter");
+
+  const holder = $("#reverseFeatureSummary");
+  if (holder) {
+    const report = reverseLatest("feature", RE.evidence?.feature_reports);
+    holder.innerHTML = report
+      ? `<div class="reverse-report-card">
+          <b>Deterministic feature report</b>
+          ${reverseDetailRows([
+            { label: "features", value: (report.features || []).length },
+            { label: "accuracy", value: report.accuracy_status },
+            { label: "source", value: (report.source_references || []).join(", ") || "none" },
+          ])}
+          <p class="reverse-hint">${esc((report.limitations || []).slice(0, 2).join(" · "))}</p>
+        </div>`
+      : `<div class="empty-note">No feature report yet. Extraction reuses the shared deterministic analyser.</div>`;
+  }
+
+  const proposals = $("#reverseProposals");
+  if (proposals) {
+    const reports = (RE.proposals || []).slice().reverse();
+    proposals.innerHTML = reports.length ? reports.map((report) => {
+      const items = (report.proposals || []).map((item, index) => {
+        // A human review updates the stored report itself; keep that decision
+        // visible on every proposal card instead of showing a stale item chip.
+        const reviewed = String(report.review?.status || "needs_review") !== "needs_review";
+        const review = reviewed ? (report.review || {}) : (item.review || {});
+        const label = reviewed ? (report.label || item.label) : item.label;
+        const reason = reviewed ? (report.reason || item.reason) : item.reason;
+        const confidence = reviewed ? report.confidence : item.confidence;
+        return `<article class="reverse-report-card">
+          <div class="reverse-stage-head">
+            <b>${esc(label || `proposal ${index + 1}`)}</b>
+            ${reverseStatusChip(review.status || "needs_review")}
+          </div>
+          <div class="reverse-detail-row"><b>confidence</b><span>${esc(
+            `${reverseValue(confidence)} / cap ${reverseValue(item.confidence_cap)}`)}</span></div>
+          <p class="reverse-hint">${esc(reason || "")} ${esc(
+            reviewed ? "human-reviewed report" : item.expected_effect || "")}</p>
+          <div class="reverse-detail-row"><b>source</b><span>${esc(
+            (item.source_references || item.source_images || []).join(", ") || "none")}</span></div>
+          <form class="reverse-inline-form" data-re-vision-form
+                data-re-vision-report="${esc(report.id || "")}"
+                data-re-vision-id="${esc(item.id || "")}">
+            <label>Corrected label <input name="label" maxlength="160" value="${esc(label || "")}"></label>
+            <label>Corrected reason <input name="reason" maxlength="400" value="${esc(reason || "")}"></label>
+            <label>Decision
+              <select name="decision">
+                ${["accept", "correct", "reject"].map((value) =>
+                  `<option value="${value}"${
+                    value === (review.decision || "accept") ? " selected" : ""}>${value}</option>`).join("")}
+              </select>
+            </label>
+            <label>Reviewer <input name="reviewer" maxlength="120" value="bench operator"></label>
+            <label>Review note <input name="note" maxlength="400" placeholder="What was checked in the reference"></label>
+            <button class="btn small ghost" type="button"
+              data-re-vision-review="${esc(item.id || "")}">Save review</button>
+          </form>
+        </article>`;
+      }).join("");
+      return `<details class="reverse-subpanel"${reports.length === 1 ? " open" : ""}>
+        <summary>${esc(report.adapter || "adapter")} · ${esc(
+          `${(report.proposals || []).length} proposal(s)`)} · ${esc(report.id || "")}</summary>
+        ${items || `<div class="empty-note">No proposals from this adapter.</div>`}
+      </details>`;
+    }).join("") : `<div class="empty-note">No vision proposals yet. Proposals are advisory and never identify a watch exactly.</div>`;
+  }
+
+  const jobs = $("#reverseJobs");
+  if (jobs) {
+    const rows = (RE.jobs || []).slice().reverse();
+    jobs.innerHTML = rows.length ? rows.map((job) => `<article class="reverse-report-card">
+      <div class="reverse-stage-head">
+        <b>${esc(job.kind || "job")} · ${esc(job.id || "")}</b>
+        ${reverseStatusChip(job.status)}
+      </div>
+      <div class="reverse-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+           aria-valuenow="${Math.round(Number(job.progress || 0) * 100)}">
+        <span style="width:${Math.round(Number(job.progress || 0) * 100)}%"></span>
+      </div>
+      <div class="reverse-detail-row"><b>stage</b><span>${esc(job.stage || "unknown")}</span></div>
+      <div class="reverse-detail-row"><b>message</b><span>${esc(job.message || "")}</span></div>
+      ${job.error ? `<p class="reverse-error">${esc(job.error)}</p>` : ""}
+      ${job.result && Object.keys(job.result).length
+        ? `<div class="reverse-detail-row"><b>result</b><span>${esc(JSON.stringify(job.result))}</span></div>` : ""}
+      ${job.cancellable ? `<button class="btn small ghost" type="button"
+        data-re-job-cancel="${esc(job.id)}">Cancel job</button>` : ""}
+    </article>`).join("") : `<div class="empty-note">No background jobs in this session.</div>`;
+  }
+}
+
+function renderReverseGeometry() {
+  reverseSetOptions("reverseCompareReference", reverseReferenceOptions(),
+    reverseSelected("reverseCompareReference"), "No reference raster ingested");
+  reverseSetOptions("reverseGeometryComponent", reverseComponentOptions(),
+    reverseSelected("reverseGeometryComponent", "case"), "No components loaded");
+  const aligned = (RE.plans || []).filter((item) => item.kind === "re_alignment")
+    .map((item) => ({ value: item.id, label: `${item.view_count || 0} view(s) · ${item.id}` }));
+  reverseSetOptions("reversePlanAlignment", aligned, "", "No alignment recorded");
+  const measurements = reverseMeasurementOptions();
+  const measurementSelect = $("#reversePlanMeasurements");
+  if (measurementSelect) {
+    const selected = new Set();
+    if (measurementSelect.selectedOptions) {
+      for (const option of measurementSelect.selectedOptions) selected.add(option.value);
+    }
+    measurementSelect.innerHTML = measurements.length
+      ? measurements.map((item) => `<option value="${esc(item.value)}"${
+        selected.has(item.value) ? " selected" : ""}>${esc(item.label)}</option>`).join("")
+      : `<option value="" disabled>No measurements recorded</option>`;
+  }
+
+  const holder = $("#reverseGeometryReports");
+  if (holder) {
+    const rows = [
+      reverseLatest("re_alignment", RE.plans),
+      reverseLatest("reference_comparison", RE.comparisons),
+      reverseLatest("refinement", RE.comparisons),
+    ].filter(Boolean);
+    holder.innerHTML = rows.length ? rows.map((row) => {
+      const summary = row.kind === "re_alignment"
+        ? `${row.resolved_count || 0}/${row.view_count || 0} view(s) resolved · residual ${
+          reverseValue(row.mean_residual_px)} px${row.multi_view ? " · multi-view" : ""}`
+        : row.kind === "reference_comparison"
+          ? `coarse silhouette diagnostic · checksum ${esc(row.checksum || "")}`
+          : `${(row.diff || []).length} bounded candidate diff(s)`;
+      return `<article class="reverse-report-card">
+        <div class="reverse-stage-head"><b>${esc(row.kind)}</b>${reverseStatusChip(
+          row.kind === "re_alignment" && row.resolved_count === row.view_count
+            ? "pass" : "pending")}</div>
+        <p class="reverse-hint">${esc(summary)}</p>
+        ${row.diff ? `<div class="reverse-detail-list">${reverseDetailRows(row.diff)}</div>` : ""}
+      </article>`;
+    }).join("") : `<div class="empty-note">No alignment, comparison or refinement report yet.</div>`;
+  }
+
+  const plans = (RE.plans || []).filter((item) => item.kind === "re_geometry_plan");
+  reverseSetOptions("reversePlanSelect", plans.map((item) => ({
+    value: item.id,
+    label: `${item.strategy || "unknown"} · ${(item.ops || []).length} op(s)${
+      item.approved ? " · approved" : ""}`,
+  })), RE.selection.plan || "", "No bounded plan recorded");
+  const plan = plans.find((item) => item.id === (reverseSelected("reversePlanSelect")
+    || RE.selection.plan));
+  const diff = $("#reversePlanDiff");
+  if (diff) {
+    diff.innerHTML = plan ? `<article class="reverse-report-card">
+      <div class="reverse-stage-head">
+        <b>${esc(plan.id)}</b>${reverseStatusChip(plan.approved ? "approved" : "needs_review")}
+      </div>
+      ${reverseDetailRows([
+        { label: "strategy", value: plan.strategy },
+        { label: "baseline", value: plan.baseline?.checksum },
+        { label: "max ops", value: plan.limits?.max_ops },
+        { label: "max relative change", value: plan.limits?.max_relative_change },
+      ])}
+      <div class="reverse-detail-list">${
+        reverseDetailRows(plan.diff || plan.mesh_steps || [])}</div>
+      ${(plan.skipped || []).length
+        ? `<p class="reverse-hint">${esc(plan.skipped.map((item) =>
+          `${item.target || item.path}: ${item.reason}`).join(" · "))}</p>` : ""}
+      ${plan.review?.note ? `<p class="reverse-hint">${esc(
+        `${plan.review.reviewer}: ${plan.review.note}`)}</p>` : ""}
+      <p class="reverse-hint">${esc((plan.limitations || []).join(" · "))}</p>
+    </article>` : `<div class="empty-note">Plans are bounded to the declared op and change limits; apply requires explicit review.</div>`;
+  }
+}
+
+function reverseMechanismRecords(graph, kind) {
+  if (!graph) return [];
+  const rows = kind === "relation" ? (graph.relations || []) : (graph.components || []);
+  return rows.map((item) => ({
+    value: item.id || item.component_id || "",
+    label: `${item.label || item.type || item.component_id || item.id}${
+      item.class ? ` · ${item.class}` : ""}${item.type ? ` · ${item.type}` : ""}`,
+  })).filter((item) => item.value);
+}
+
+function renderReverseMechanics() {
+  const graphs = (RE.mechanisms || []).filter((item) => item.kind === "re_mechanism");
+  graphs.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+  const holder = $("#reverseMechanisms");
+  if (holder) {
+    holder.innerHTML = graphs.length ? graphs.map((graph) => `<article class="reverse-report-card">
+      <div class="reverse-stage-head"><b>${esc(graph.id)}</b>${reverseStatusChip(
+        graph.reviewed ? "reviewed" : "pending")}</div>
+      ${reverseDetailRows([
+        { label: "components", value: (graph.components || []).length },
+        { label: "observed constraints", value: graph.observed_count },
+        { label: "hypotheses", value: graph.hypothesis_count },
+        { label: "relation classes", value: Object.entries(graph.relation_counts || {})
+          .filter(([, count]) => count).map(([kind, count]) => `${kind}: ${count}`).join(", ") },
+      ])}
+      <p class="reverse-hint">${esc((graph.limitations || []).slice(0, 2).join(" · "))}</p>
+    </article>`).join("") : `<div class="empty-note">No mechanism graph recorded. Component class must be declared, never guessed from a silhouette.</div>`;
+  }
+  reverseSetOptions("reverseMechanismGraph", graphs.map((item) => ({
+    value: item.id, label: `${item.id} · ${(item.components || []).length} component(s)`,
+  })), RE.selection.mechanism || "", "No mechanism graph recorded");
+  const graph = graphs.find((item) => item.id === (reverseSelected("reverseMechanismGraph")
+    || RE.selection.mechanism));
+  const type = reverseSelected("reverseMechanismTargetType", "component");
+  reverseSetOptions("reverseMechanismTarget", reverseMechanismRecords(graph, type), "",
+    type === "relation" ? "No constraints in this graph" : "No components in this graph");
+}
+
+function renderReverseValidation() {
+  const holder = $("#reverseValidationStages");
+  if (holder) {
+    const reports = (RE.validations || []).filter((item) => item.kind === "re_validation");
+    const latest = reports.slice().sort((a, b) =>
+      Number(b.created_at || 0) - Number(a.created_at || 0))[0];
+    holder.innerHTML = latest ? `<article class="reverse-report-card">
+      <div class="reverse-stage-head">
+        <b>${esc(latest.id)}</b>${reverseStatusChip(latest.status)}
+      </div>
+      ${reverseDetailRows([
+        { label: "checksum", value: latest.checksum },
+        { label: "revision", value: latest.revision },
+        { label: "final commit", value: latest.final_commit_allowed },
+        { label: "blocked", value: (latest.blocked_codes || []).join(", ") || "none" },
+        { label: "pending", value: (latest.pending_codes || []).join(", ") || "none" },
+      ])}
+      <div class="reverse-detail-list">${(latest.stages || []).map((stage) =>
+        `<div class="reverse-detail-row"><b>${esc(stage.label || stage.code)}</b>${
+          reverseStatusChip(stage.status)}</div>`).join("")}</div>
+      <p class="reverse-hint">${esc((latest.limits || []).slice(0, 2).join(" · "))}</p>
+    </article>` : `<div class="empty-note">Validation aggregates real session evidence; hidden parts and manufacturing readiness are never claimed.</div>`;
+  }
+  const validations = (RE.validations || []).filter((item) => item.kind === "re_validation");
+  const authorizations = (RE.validations || []).filter((item) => item.kind === "re_review");
+  const plans = (RE.plans || []).filter((item) => item.kind === "re_geometry_plan"
+    && item.approved);
+  reverseSetOptions("reverseValidationSelect", validations.map((item) => ({
+    value: item.id, label: `${item.status} · ${item.checksum}`,
+  })), RE.selection.validation || "", "Run validation first");
+  reverseSetOptions("reverseAuthorizationSelect", authorizations.map((item) => ({
+    value: item.id, label: `${item.review?.reviewer || "user"} · ${item.id}`,
+  })), RE.selection.authorization || "", "Authorization required");
+  reverseSetOptions("reverseFinalPlanSelect", plans.map((item) => ({
+    value: item.id, label: `${item.strategy} · ${item.id}`,
+  })), "", "Approved plan required");
+  reverseSetOptions("reverseCommitSelect", (RE.commits || [])
+    .filter((item) => item.kind === "re_geometry_commit" || item.kind === "re_commit")
+    .map((item) => ({ value: item.id, label: `${item.kind} · ${item.id}` })), "",
+  "No reviewed commit to revert");
+}
+
+function scheduleReverseJobPolling() {
+  if (RE.jobTimer) { clearTimeout(RE.jobTimer); RE.jobTimer = 0; }
+  if (String(document.body?.dataset?.workspace || "") !== "reverse") return;
+  if (!RE.jobs.some((job) => ["queued", "running"].includes(job.status))) return;
+  RE.jobTimer = setTimeout(async () => {
+    RE.jobTimer = 0;
+    if (String(document.body?.dataset?.workspace || "") !== "reverse") return;
+    try {
+      const data = await api("/api/re/jobs");
+      RE.jobs = Array.isArray(data.jobs) ? data.jobs : [];
+      renderReverseFeatures();
+      scheduleReverseJobPolling();
+    } catch { /* a transient poll failure must not break the workbench */ }
+  }, 700);
+}
+
+async function loadReverseProject(force = false) {
+  if (!STATE) return;
+  if (RE.loading) return;
+  if (RE.loaded && !force) return;
+  const session = AGENT.sessionId || currentSession();
+  RE.loading = true;
+  RE.error = "";
+  renderReverseStatus();
+  try {
+    const [data, jobData, adapterData, proposalData, planData, comparisonData,
+      commitData, mechanismData, schemaData, validationData] = await Promise.all([
+        api("/api/re/project"),
+        api("/api/re/jobs"),
+        api("/api/re/vision/adapters"),
+        api("/api/re/vision/proposals"),
+        api("/api/re/geometry/plans"),
+        api("/api/reconstruction/reports"),
+        api("/api/re/commits"),
+        api("/api/re/mechanisms"),
+        api("/api/re/mechanism/schema"),
+        api("/api/re/validation"),
+      ]);
+    if ((AGENT.sessionId || currentSession()) !== session) return;
+    RE.project = data.project || null;
+    RE.workflow = data.workflow || null;
+    RE.evidence = data.evidence || null;
+    RE.disagreements = data.disagreements || null;
+    RE.canonical = data.canonical || null;
+    RE.media = Array.isArray(data.media_ingests) ? data.media_ingests : [];
+    RE.components = Array.isArray(data.components) ? data.components : [];
+    RE.jobs = Array.isArray(jobData.jobs) ? jobData.jobs : [];
+    RE.adapters = Array.isArray(adapterData.adapters) ? adapterData.adapters : [];
+    RE.proposals = Array.isArray(proposalData.proposals) ? proposalData.proposals : [];
+    RE.plans = Array.isArray(planData.plans) ? planData.plans : [];
+    RE.comparisons = Array.isArray(comparisonData.reports) ? comparisonData.reports : [];
+    RE.commits = Array.isArray(commitData.commits) ? commitData.commits : [];
+    RE.mechanisms = Array.isArray(mechanismData.mechanisms) ? mechanismData.mechanisms : [];
+    RE.mechanismSchema = schemaData || null;
+    RE.validations = Array.isArray(validationData.reports) ? validationData.reports : [];
+    RE.loaded = true;
+    populateReverseProjectForm();
+    scheduleReverseJobPolling();
+  } catch (error) {
+    RE.error = error.message;
+    RE.loaded = false;
+    toast(`reverse-engineering project failed: ${error.message}`, true);
+  } finally {
+    RE.loading = false;
+    renderReverse();
+  }
+}
+
+function reverseProjectFields() {
+  return {
+    title: $("#reverseProjectTitle")?.value || "Untitled reconstruction",
+    subject_scope: $("#reverseProjectScope")?.value || "combined",
+    physical_subject: $("#reversePhysicalSubject")?.value || "",
+    goal: $("#reverseProjectGoal")?.value || "",
+    stage: $("#reverseProjectStage")?.value || "project",
+  };
+}
+
+async function createReverseProject() {
+  if (RE.busy) return;
+  if (RE.project) {
+    toast("one reverse-engineering project is bound to this design session");
+    return;
+  }
+  RE.busy = "creating project";
+  renderReverse();
+  try {
+    const payload = await api("/api/re/projects", reverseProjectFields());
+    toast(payload.created ? "reverse-engineering project created" : "project already exists");
+  } catch (error) {
+    toast(`cannot create project: ${error.message}`, true);
+  } finally {
+    RE.busy = "";
+    await loadReverseProject(true);
+  }
+}
+
+async function saveReverseProject() {
+  if (RE.busy) return;
+  const fields = reverseProjectFields();
+  RE.busy = "saving project";
+  renderReverse();
+  try {
+    if (RE.project?.id) {
+      const patch = { ...fields };
+      // Saving an implemented stage is an explicit human action; it never
+      // auto-completes a later phase.
+      if (RE_IMPLEMENTED_STAGES.has(patch.stage)) {
+        patch.stage_status = { [patch.stage]: "in_progress" };
+      }
+      await api("/api/re/projects/update", { id: RE.project.id, patch });
+      toast("project metadata saved");
+    } else {
+      const payload = await api("/api/re/projects", fields);
+      toast(payload.created ? "reverse-engineering project created" : "project already exists");
+    }
+  } catch (error) {
+    toast(`cannot save project: ${error.message}`, true);
+  } finally {
+    RE.busy = "";
+    await loadReverseProject(true);
+  }
+}
+
+function reverseAssetProvenance() {
+  const select = $("#reverseAssetComponents");
+  const components = [];
+  if (select?.selectedOptions) {
+    for (const option of select.selectedOptions) {
+      if (option.value) components.push(option.value);
+    }
+  }
+  return {
+    source: $("#reverseAssetSource")?.value || "",
+    units: $("#reverseAssetUnits")?.value || "unknown",
+    coordinate_system: $("#reverseAssetCoordinateSystem")?.value || "unknown",
+    components,
+  };
+}
+
+async function ingestReverseAsset(file) {
+  if (!file || RE.busy) return false;
+  if (file.size > 2 * 1024 * 1024) {
+    toast("evidence asset must be under 2 MB", true);
+    return false;
+  }
+  const provenance = reverseAssetProvenance();
+  const filename = String(file.name || "asset");
+  RE.busy = `ingesting ${filename}`;
+  renderReverse();
+  try {
+    const asset = await readFileAsDataUrl(file);
+    const payload = await api("/api/re/assets", {
+      filename,
+      asset,
+      source: provenance.source,
+      units: provenance.units,
+      coordinate_system: provenance.coordinate_system,
+      components: provenance.components,
+      reference: {
+        title: filename.replace(/\.[^.]+$/, ""),
+        view: "other",
+        projection: "unknown",
+        source: provenance.source,
+        components: provenance.components,
+      },
+    });
+    toast(`stored ${filename} as ${payload.metadata?.geometry_role || "evidence"}`);
+    await loadReverseProject(true);
+    return true;
+  } catch (error) {
+    toast(`asset ingestion failed: ${error.message}`, true);
+    return false;
+  } finally {
+    RE.busy = "";
+    renderReverse();
+  }
+}
+
+async function ingestReverseMedia(file) {
+  if (!file || RE.busy) return false;
+  if (file.size > 2 * 1024 * 1024) {
+    toast("media evidence must be under 2 MB", true);
+    return false;
+  }
+  const filename = String(file.name || "media");
+  const lower = filename.toLowerCase();
+  const kind = file.type === "application/pdf" || lower.endsWith(".pdf")
+    ? "pdf"
+    : String(file.type || "").startsWith("video/") ? "video" : "image";
+  RE.busy = `ingesting ${filename}`;
+  renderReverse();
+  try {
+    const dataUrl = await readFileAsDataUrl(file);
+    const payload = await api("/api/media/ingest", {
+      filename,
+      data_url: dataUrl,
+      kind,
+    });
+    const provenance = payload.provenance || {};
+    const frames = Number(provenance.frame_count || 0);
+    toast(kind === "video"
+      ? `stored ${filename} · ${frames} frame(s) extracted`
+      : `stored ${filename} as ${kind} evidence`);
+    await loadReverseProject(true);
+    return true;
+  } catch (error) {
+    toast(`media ingestion failed: ${error.message}`, true);
+    return false;
+  } finally {
+    RE.busy = "";
+    renderReverse();
+  }
+}
+
+async function saveReverseAssetMetadata(id, form) {
+  if (!id || !form || RE.busy) return;
+  RE.busy = "saving asset provenance";
+  renderReverse();
+  try {
+    await api("/api/re/assets/update", {
+      id,
+      patch: {
+        units: reverseFormValue(form, "units") || "unknown",
+        coordinate_system: reverseFormValue(form, "coordinate_system") || "unknown",
+        source: reverseFormValue(form, "source"),
+      },
+    });
+    toast("asset provenance saved");
+    await loadReverseProject(true);
+  } catch (error) {
+    toast(`cannot save asset provenance: ${error.message}`, true);
+  } finally {
+    RE.busy = "";
+    renderReverse();
+  }
+}
+
+async function correctReverseMeasurement(id, form) {
+  if (!id || !form || RE.busy) return;
+  const measurementId = reverseFormValue(form, "measurement_id") || id;
+  const raw = reverseFormValue(form, "value");
+  const value = Number(raw);
+  if (raw && !Number.isFinite(value)) {
+    toast("enter a finite corrected value", true);
+    return;
+  }
+  const status = reverseFormValue(form, "status");
+  const method = reverseFormValue(form, "method");
+  const note = reverseFormValue(form, "note");
+  const retire = Boolean(form.querySelector('[name="retire_value"]')?.checked);
+  if (retire && !note) {
+    toast("retiring an observation requires a documented reason", true);
+    return;
+  }
+  if (!raw && !status && !method && !note && !retire) {
+    toast("provide a corrected value, status, method or note", true);
+    return;
+  }
+  RE.busy = "correcting measurement";
+  renderReverse();
+  try {
+    const patch = {};
+    if (retire) { patch.value = null; patch.status = "unknown"; }
+    else if (raw) patch.value = value;
+    if (method) patch.method = method;
+    if (status && !retire) patch.status = status;
+    if (note) patch.note = note;
+    await api("/api/re/measurements/update", { id: measurementId, patch });
+    toast("measurement correction saved — every disagreement stays inspectable");
+    await loadReverseProject(true);
+  } catch (error) {
+    toast(`cannot correct measurement: ${error.message}`, true);
+  } finally {
+    RE.busy = "";
+    renderReverse();
+  }
+}
+
+async function runReverseAction(label, path, body = {}, options = {}) {
+  if (RE.busy) return null;
+  if (options.confirm && typeof confirm === "function"
+      && !confirm(options.confirm)) return null;
+  RE.busy = label;
+  renderReverseStatus();
+  try {
+    const payload = typeof body === "function" ? body() : body;
+    const data = await api(path, payload);
+    if (options.canonical && !applyState(data)) {
+      throw new Error("the revised design could not be applied locally");
+    }
+    toast(options.success || `${label} completed`);
+    await loadReverseProject(true);
+    if (options.canonical && typeof loadVersions === "function") loadVersions();
+    return data;
+  } catch (error) {
+    toast(`${label} failed: ${error.message}`, true);
+    return null;
+  } finally {
+    RE.busy = "";
+    renderReverse();
+  }
+}
+
+async function extractReverseFeatures() {
+  const reference_id = reverseSelected("reverseFeatureReference");
+  if (!reference_id) {
+    toast("ingest a decodable reference before extracting features", true);
+    return;
+  }
+  await runReverseAction("extracting features", "/api/re/features/extract",
+    { reference_id }, { success: "deterministic feature report saved" });
+}
+
+async function proposeReverseVision() {
+  const reference_id = reverseSelected("reverseFeatureReference");
+  if (!reference_id) {
+    toast("ingest a decodable reference before proposing annotations", true);
+    return;
+  }
+  const adapter = reverseSelected("reverseVisionAdapter", "deterministic");
+  await runReverseAction("proposing annotations", "/api/re/vision/propose",
+    { reference_id, adapter }, {
+      success: `${adapter} proposals saved as review-only evidence`,
+    });
+}
+
+async function reviewReverseVision(form) {
+  const reportId = String(form?.dataset?.reVisionReport || "");
+  if (!reportId || !form || RE.busy) return;
+  await runReverseAction("saving proposal review", "/api/re/vision/review", {
+    id: reportId,
+    patch: {
+      decision: reverseFormValue(form, "decision") || "accept",
+      label: reverseFormValue(form, "label"),
+      reason: reverseFormValue(form, "reason"),
+      reviewer: reverseFormValue(form, "reviewer") || "user",
+      note: reverseFormValue(form, "note"),
+    },
+  }, { success: "proposal review recorded" });
+}
+
+async function startReverseJob(kind) {
+  const reference_id = reverseSelected("reverseFeatureReference");
+  if (!reference_id) {
+    toast("select a decodable reference before starting a job", true);
+    return;
+  }
+  const adapter = reverseSelected("reverseVisionAdapter", "deterministic");
+  const payload = { reference_id };
+  if (kind === "vision_proposal") payload.adapter = adapter;
+  await runReverseAction(`starting ${kind} job`, "/api/re/jobs/start",
+    { kind, payload }, { success: `${kind} job started` });
+}
+
+async function cancelReverseJob(id) {
+  if (!id) return;
+  await runReverseAction("cancelling job", "/api/re/jobs/cancel", { id },
+    { success: "cancellation requested" });
+}
+
+async function alignReverseViews() {
+  const views = reverseJsonInput("reverseAlignmentViews", "alignment views");
+  if (!views.length) {
+    toast("provide at least one alignment view", true);
+    return;
+  }
+  await runReverseAction("aligning views", "/api/re/geometry/align", { views },
+    { success: "explicit multi-view alignment recorded" });
+}
+
+async function compareReverseGeometry() {
+  const reference_id = reverseSelected("reverseCompareReference");
+  if (!reference_id) {
+    toast("ingest a reference raster before comparing silhouettes", true);
+    return;
+  }
+  const component = reverseSelected("reverseGeometryComponent", "case");
+  await runReverseAction("comparing silhouettes", "/api/re/geometry/compare",
+    { reference_id, component }, {
+      success: "coarse silhouette diagnostic saved (not metrology)",
+    });
+}
+
+async function planReverseGeometry() {
+  const strategy = reverseSelected("reversePlanStrategy", "parametric");
+  const alignment_id = reverseSelected("reversePlanAlignment");
+  const measurement_ids = reverseSelectedValues("reversePlanMeasurements");
+  const component = reverseSelected("reverseGeometryComponent", "case");
+  await runReverseAction("building bounded plan", "/api/re/geometry/plan", {
+    strategy, alignment_id: alignment_id || undefined,
+    measurement_ids, component,
+  }, { success: "bounded reconstruction plan saved for review" });
+}
+
+async function refineReverseGeometry() {
+  const measurement_ids = reverseSelectedValues("reversePlanMeasurements");
+  await runReverseAction("refining candidates", "/api/re/geometry/refine",
+    { measurement_ids }, { success: "bounded refinement recorded" });
+}
+
+async function approveReversePlan() {
+  const id = reverseSelected("reversePlanSelect", RE.selection.plan);
+  if (!id) { toast("create a bounded plan before approving it", true); return; }
+  const note = reverseInput("reversePlanNote");
+  if (note.length < 8) {
+    toast("a review note of at least 8 characters is required", true);
+    return;
+  }
+  await runReverseAction("approving plan", "/api/re/geometry/approve", {
+    id,
+    patch: {
+      reviewed: true,
+      approved: true,
+      reviewer: reverseInput("reversePlanReviewer", "user"),
+      note,
+    },
+  }, { success: "plan approval stored with reviewer and note" });
+}
+
+async function applyReversePlan() {
+  const id = reverseSelected("reversePlanSelect", RE.selection.plan);
+  if (!id) { toast("select a bounded plan to apply", true); return; }
+  const plan = (RE.plans || []).find((item) => item.id === id);
+  if (!plan?.approved) {
+    toast("the plan must be explicitly reviewed and approved first", true);
+    return;
+  }
+  await runReverseAction("applying approved plan", "/api/re/geometry/apply", {
+    id, reviewed: true, approved: true, label: "Reviewed RE geometry",
+  }, {
+    canonical: true,
+    success: "approved bounded plan applied as a new revision",
+    confirm: "Apply this reviewed bounded plan to the canonical design? This creates a new revision and can be rolled back.",
+  });
+}
+
+async function buildReverseMechanism() {
+  const components = reverseJsonInput("reverseMechanismComponents", "components");
+  const relations = reverseJsonInput("reverseMechanismRelations", "constraints");
+  await runReverseAction("building mechanism graph", "/api/re/mechanism/build",
+    { components, relations }, {
+      success: "declared mechanism graph saved with observed/hypothesised links",
+    });
+}
+
+async function reviewReverseMechanism() {
+  const id = reverseSelected("reverseMechanismGraph", RE.selection.mechanism);
+  const target = reverseSelected("reverseMechanismTarget");
+  if (!id || !target) {
+    toast("select a graph and a component or constraint to review", true);
+    return;
+  }
+  const type = reverseSelected("reverseMechanismTargetType", "component");
+  const note = reverseInput("reverseMechanismNote");
+  if (note.length < 8) {
+    toast("a review note of at least 8 characters is required", true);
+    return;
+  }
+  const decision = reverseSelected("reverseMechanismDecision", "accept");
+  const update = {
+    decision,
+    note,
+    reviewer: reverseInput("reverseMechanismReviewer", "user"),
+  };
+  if (type === "relation" && decision !== "reject") {
+    update.observed = reverseChecked("reverseMechanismObserved");
+  }
+  const patch = { note: update.note, reviewer: update.reviewer };
+  if (type === "relation") patch.relations = { [target]: update };
+  else patch.components = { [target]: update };
+  await runReverseAction("saving mechanism review", "/api/re/mechanism/review",
+    { id, patch }, { success: "mechanism review recorded" });
+}
+
+async function runReverseValidation() {
+  await runReverseAction("running validation", "/api/re/validation/run", {},
+    { success: "validation report saved" });
+}
+
+async function reviewReverseValidation() {
+  const id = reverseSelected("reverseValidationSelect", RE.selection.validation);
+  if (!id) { toast("run validation before authorizing a commit", true); return; }
+  const note = reverseInput("reverseAuthorizationNote");
+  if (note.length < 12) {
+    toast("an authorization note of at least 12 characters is required", true);
+    return;
+  }
+  if (!reverseChecked("reverseValidationReviewed")
+      || !reverseChecked("reverseValidationApproved")) {
+    toast("both reviewed and approved must be checked explicitly", true);
+    return;
+  }
+  await runReverseAction("authorizing final commit", "/api/re/validation/review", {
+    id,
+    patch: {
+      reviewed: true,
+      approved: true,
+      reviewer: reverseInput("reverseValidationReviewer", "user"),
+      note,
+    },
+  }, { success: "final commit authorization stored" });
+}
+
+async function commitReverseFinal() {
+  const id = reverseSelected("reverseAuthorizationSelect", RE.selection.authorization);
+  const plan_id = reverseSelected("reverseFinalPlanSelect");
+  const note = reverseInput("reverseFinalNote");
+  if (!id || !plan_id) {
+    toast("a validation authorization and an approved plan are required", true);
+    return;
+  }
+  if (note.length < 12) {
+    toast("a final commit note of at least 12 characters is required", true);
+    return;
+  }
+  if (!reverseChecked("reverseFinalReviewed") || !reverseChecked("reverseFinalApproved")) {
+    toast("both reviewed and approved must be checked explicitly", true);
+    return;
+  }
+  await runReverseAction("committing canonical design", "/api/re/commit/final", {
+    id, plan_id, note, reviewed: true, approved: true, label: note,
+  }, {
+    canonical: true,
+    success: "final reverse-engineering commit applied",
+    confirm: "Commit this reviewed reconstruction to the canonical design? The pre-commit version is saved for rollback.",
+  });
+}
+
+async function rollbackReverseCommit() {
+  const id = reverseSelected("reverseCommitSelect");
+  const note = reverseInput("reverseRollbackNote");
+  if (!id) { toast("select a commit to roll back", true); return; }
+  if (note.length < 8) {
+    toast("a rollback note of at least 8 characters is required", true);
+    return;
+  }
+  if (!reverseChecked("reverseRollbackApproved")) {
+    toast("rollback approval must be checked explicitly", true);
+    return;
+  }
+  await runReverseAction("rolling back commit", "/api/re/rollback", {
+    id, note, approved: true,
+  }, {
+    canonical: true,
+    success: "commit rolled back to its exact pre-commit version",
+    confirm: "Roll this commit back to its saved pre-commit version? This creates a new undoable revision.",
+  });
+}
+
+async function openReverseReference(id) {
+  if (!id) return;
+  setWorkspace("engineering");
+  switchTab("references");
+  if (!REFERENCE.loaded) await loadReferences(true);
+  await openReference(id);
+}
+
+function exportReverseEvidence() {
+  if (!RE.loaded || !RE.evidence) {
+    toast("load the reverse-engineering project before exporting", true);
+    return;
+  }
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    toast("this browser cannot download files", true);
+    return;
+  }
+  const payload = {
+    exported_at: new Date().toISOString(),
+    session_id: RE.canonical?.design_session || AGENT.sessionId || currentSession(),
+    project: RE.project,
+    workflow: RE.workflow,
+    evidence: RE.evidence,
+    disagreements: RE.disagreements,
+    canonical_binding: RE.canonical,
+    note: "Evidence snapshot. The canonical spec was not mutated by this export.",
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: "application/json",
+  });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `reverse-${slug(payload.session_id)}.json`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+  toast("evidence snapshot exported");
+}
+
 function referenceFormValues(form) {
   const values = {};
   for (const field of form.querySelectorAll("input[name], select[name], textarea[name]")) {
-    values[field.name] = field.value;
+    if (field.multiple) {
+      values[field.name] = [...field.querySelectorAll("option:checked")]
+        .map((option) => option.value);
+    } else values[field.name] = field.value;
+  }
+  if (form.querySelector('[data-reference-review-check]')) {
+    values.reviewed = Boolean(form.querySelector('[data-reference-review-check]').checked);
   }
   return values;
 }
 
-function uploadReferenceFile(file) {
-  if (!file) return;
-  if (typeof FileReader !== "function") { toast("this browser cannot read local files", true); return; }
-  if (file.size > 3 * 1024 * 1024) { toast("reference must be under 3 MB", true); return; }
-  const reader = new FileReader();
-  reader.onerror = () => toast("could not read that file", true);
-  reader.onload = async () => {
-    REFERENCE.busy = "upload";
-    try {
-      const payload = await api("/api/references", {
-        title: String(file.name || "reference").replace(/\.[^.]+$/, ""),
-        asset: String(reader.result || ""),
-        filename: file.name,
-        view: "perspective",
-        projection: "unknown",
-        kind: "image",
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader !== "function") { reject(new Error("this browser cannot read local files")); return; }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("could not read that file"));
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function uploadReferenceFile(file, options = {}) {
+  if (!file) return false;
+  if (file.size > 3 * 1024 * 1024) { toast("reference must be under 3 MB", true); return false; }
+  REFERENCE.busy = options.replaceId ? "replace" : "upload";
+  try {
+    const dataUrl = await readFileAsDataUrl(file);
+    const filename = String(file.name || "reference");
+    const title = filename.replace(/\.[^.]+$/, "");
+    if (options.replaceId) {
+      const question = `Replace the image on “${REFERENCE.items.find((item) => item.id === options.replaceId)?.title || "this reference"}”? The metadata, calibrations and measurements are kept.`;
+      if (typeof confirm === "function" && !confirm(question)) return false;
+      await api("/api/references/update", {
+        id: options.replaceId, asset: dataUrl, filename,
       });
-      const id = payload.reference?.id || "";
-      REFERENCE.selected = id;
-      REFERENCE.loaded = false;
+      REFERENCE.selected = options.replaceId;
+      toast("reference image replaced");
+    } else {
+      const payload = await api("/api/references", {
+        title,
+        asset: dataUrl,
+        filename,
+        view: options.view || "perspective",
+        projection: options.projection || "unknown",
+        kind: options.kind || "image",
+      });
+      REFERENCE.selected = payload.reference?.id || "";
       toast("reference attached — type its view and projection");
-      await loadReferences(true);
-    } catch (error) {
-      toast(`reference upload failed: ${error.message}`, true);
-    } finally {
-      REFERENCE.busy = "";
+      if (options.attach) {
+        CHAT.attachments.push(dataUrl);
+        renderAttachments();
+      }
     }
-  };
-  reader.readAsDataURL(file);
+    REFERENCE.loaded = false;
+    await loadReferences(true);
+    return true;
+  } catch (error) {
+    toast(`reference ${options.replaceId ? "replacement" : "upload"} failed: ${error.message}`, true);
+    return false;
+  } finally {
+    REFERENCE.busy = "";
+    REFERENCE.replaceTarget = "";
+  }
+}
+
+async function uploadDesignReferenceFiles(files) {
+  const list = [...(files || [])].slice(0, 4);
+  if (!list.length) return;
+  const replaceId = REFERENCE.replaceTarget || "";
+  for (const file of list) {
+    const uploaded = await uploadReferenceFile(file, { attach: !replaceId, replaceId });
+    if (replaceId) break;
+    if (!uploaded) break;
+  }
+  renderDesignReferences();
+}
+
+async function attachStoredReferenceToChat(id) {
+  try {
+    const response = await fetch(referenceAssetUrl(id), {
+      headers: { "X-WatchCAD-Session": currentSession() },
+    });
+    if (!response.ok) return false;
+    const blob = await response.blob();
+    const dataUrl = await readFileAsDataUrl(blob);
+    if (!CHAT.attachments.includes(dataUrl)) CHAT.attachments.push(dataUrl);
+    renderAttachments();
+    return true;
+  } catch { return false; }
+}
+
+function componentOptions(selected, multiple = false) {
+  const selectedIds = multiple
+    ? new Set(Array.isArray(selected) ? selected.map(String) : [])
+    : new Set(selected ? [String(selected)] : []);
+  const choices = (TREE.components || []).map((component) => {
+    const id = String(component.id || "");
+    return `<option value="${esc(id)}"${selectedIds.has(id) ? " selected" : ""}>${esc(component.label || id)}</option>`;
+  }).join("");
+  if (multiple) {
+    return choices || `<option value="" disabled>No components loaded</option>`;
+  }
+  return `<option value=""${selectedIds.has("") ? " selected" : ""}>Unassigned</option>${choices}`;
 }
 
 async function onReferenceSubmit(event) {
@@ -4652,8 +7151,8 @@ async function onReferenceSubmit(event) {
   try {
     if (mode === "meta") {
       REFERENCE.busy = "meta";
-      const components = String(values.components || "")
-        .split(",").map((item) => item.trim()).filter(Boolean);
+      const components = (Array.isArray(values.components) ? values.components : [])
+        .map((item) => String(item).trim()).filter(Boolean);
       await api("/api/references/update", {
         id,
         patch: {
@@ -4665,6 +7164,24 @@ async function onReferenceSubmit(event) {
         },
       });
       toast("reference metadata saved");
+    } else if (mode === "homography") {
+      const parsePoint = (raw) => {
+        const parts = String(raw ?? "").split(",").map((part) => Number(part.trim()));
+        if (parts.length !== 2 || parts.some((part) => !Number.isFinite(part))) {
+          throw new Error("each point must be two numbers: x,y");
+        }
+        return parts;
+      };
+      const planePoints = [0, 1, 2, 3].map((index) => parsePoint(values[`p${index}`]));
+      const imagePoints = [0, 1, 2, 3].map((index) => parsePoint(values[`i${index}`]));
+      REFERENCE.busy = "homography";
+      await api("/api/calibrations/homography", {
+        reference_id: id,
+        plane_points: planePoints,
+        image_points: imagePoints,
+        confidence: Number(values.confidence || 0),
+      });
+      toast("four-point calibration recorded");
     } else if (mode === "calibrate") {
       const known = Number(values.known_length_mm);
       const pixels = Number(values.pixel_length);
@@ -4735,19 +7252,76 @@ async function compareReferenceToModel(id) {
   const reference = REFERENCE.detail;
   REFERENCE.busy = "compare";
   REFERENCE.compare = null;
+  REFERENCE.review = null;
+  REFERENCE.reviewed = false;
   renderReferenceDetail();
   try {
     const calibration = (reference?.calibrations || []).slice(-1)[0];
     const data = await api("/api/reconstruction/compare", {
       reference_id: id,
       view: reference?.view || "",
-      component: "",
+      component: (reference?.components || [])[0] || "",
       calibration_id: calibration?.id || undefined,
     });
     REFERENCE.compare = data.report || null;
     toast("comparison complete — advisory diagnostic only");
   } catch (error) {
     toast(`comparison failed: ${error.message}`, true);
+  } finally {
+    REFERENCE.busy = "";
+    renderReferenceDetail();
+  }
+}
+
+async function buildReferenceReview(id, mode) {
+  if (!id || REFERENCE.busy) return;
+  const reference = REFERENCE.detail;
+  if (!reference || reference.id !== id) return;
+  const measurementIds = (reference.measurements || [])
+    .map((item) => item.id).filter(Boolean);
+  REFERENCE.busy = mode;
+  REFERENCE.review = null;
+  REFERENCE.reviewed = false;
+  renderReferenceDetail();
+  try {
+    const body = { measurement_ids: measurementIds };
+    if (mode === "refine") body.max_iterations = 2;
+    const data = await api(`/api/reconstruction/${mode === "refine" ? "refine" : "proposal"}`, body);
+    REFERENCE.review = data.proposal || data.refinement || data.report || null;
+    toast(mode === "refine"
+      ? "bounded refinement ready — review before applying"
+      : "review-only proposal ready");
+  } catch (error) {
+    toast(`${mode} failed: ${error.message}`, true);
+  } finally {
+    REFERENCE.busy = "";
+    renderReferenceDetail();
+  }
+}
+
+async function commitReferenceReview(id) {
+  const report = REFERENCE.review;
+  if (!report || !REFERENCE.reviewed || REFERENCE.busy) return;
+  if (report.id && id && report.id !== id) return;
+  const question = "Commit this reviewed evidence diff? The design will get a new solved and verified revision; you can undo it from History.";
+  if (typeof confirm === "function" && !confirm(question)) return;
+  REFERENCE.busy = "commit";
+  renderReferenceDetail();
+  try {
+    const data = await api("/api/reconstruction/commit", {
+      proposal_id: report.id,
+      reviewed: true,
+      approved: true,
+      label: "Reviewed reference reconstruction",
+    });
+    if (!applyState(data)) throw new Error("the committed state was not applied");
+    REFERENCE.compare = null;
+    REFERENCE.review = null;
+    REFERENCE.reviewed = false;
+    toast("reviewed reconstruction committed as a new revision");
+    await refreshReference(id);
+  } catch (error) {
+    toast(`commit failed: ${error.message}`, true);
   } finally {
     REFERENCE.busy = "";
     renderReferenceDetail();
@@ -4765,11 +7339,14 @@ async function deleteReferenceRecord(id) {
       REFERENCE.selected = REFERENCE.items[0]?.id || "";
       REFERENCE.detail = null;
       REFERENCE.compare = null;
+      REFERENCE.review = null;
+      REFERENCE.reviewed = false;
       REFERENCE.proposals = {};
     }
     toast("reference record deleted");
     if (REFERENCE.selected) await openReference(REFERENCE.selected);
     else renderReferences();
+    renderDesignReferences();
   } catch (error) {
     toast(`delete failed: ${error.message}`, true);
   }
@@ -4782,6 +7359,10 @@ function onReferenceClick(event) {
   if (remove) { deleteReferenceRecord(remove.dataset.referenceDelete); return; }
   const compare = event.target.closest("[data-reference-compare]");
   if (compare) { compareReferenceToModel(compare.dataset.referenceCompare); return; }
+  const review = event.target.closest("[data-reference-review]");
+  if (review) { buildReferenceReview(review.dataset.referenceId, review.dataset.referenceReview); return; }
+  const commit = event.target.closest("[data-reference-commit]");
+  if (commit) { commitReferenceReview(commit.dataset.referenceCommit); return; }
 }
 
 function formatVersionTime(stamp) {
@@ -5306,6 +7887,16 @@ function onGlobalKeydown(event) {
     }
     return;
   }
+  // Activate the focused viewport control explicitly.  Relying only on the
+  // button's native Enter/Space default leaves keyboard users at the mercy of
+  // automation engines that suppress default actions for synthetic keys.
+  const viewButton = (key === "Enter" || key === " ")
+    ? event.target?.closest?.("#viewportToolbar [data-view], #viewportToolbar [data-motion]") : null;
+  if (viewButton && !viewButton.disabled) {
+    event.preventDefault();
+    viewButton.click();
+    return;
+  }
   if (editable) return;
 
   if (mod && key.toLowerCase() === "z") {
@@ -5327,9 +7918,14 @@ function onGlobalKeydown(event) {
     search?.focus?.();
     return;
   }
-  if (key === "1" || key === "2" || key === "3" || key === "4") {
+  if (["1", "2", "3", "4", "5", "6"].includes(key)) {
     event.preventDefault();
-    setWorkspace(["design", "engineering", "optimise", "mydesigns"][Number(key) - 1]);
+    setWorkspace(WORKSPACES[Number(key) - 1]);
+    return;
+  }
+  if (key.toLowerCase() === "n") {
+    event.preventDefault();
+    toggleNav();
     return;
   }
   if (key.toLowerCase() === "h") {
@@ -5366,6 +7962,8 @@ function onGlobalClick(event) {
   }
   const wireframe = event.target.closest("[data-wireframe]");
   if (wireframe) { toggleWireframeMode(); return; }
+  const motion = event.target.closest("[data-motion]");
+  if (motion) { toggleMotionMode(); return; }
   if (event.target.closest("[data-fullscreen]")) { toggleFullscreen(); return; }
   if (event.target.closest("[data-screenshot]")) { screenshotView(); return; }
 
@@ -5373,7 +7971,8 @@ function onGlobalClick(event) {
   if (createDesign) { createDesignFromStarter(createDesign.dataset.libraryCreate); return; }
   const briefDesign = event.target.closest("[data-library-brief]");
   if (briefDesign) {
-    const starter = LIBRARY.starters.find((row) => row.id === briefDesign.dataset.libraryBrief);
+    const starter = [...LIBRARY.starters, ...LIBRARY.benchmarks]
+      .find((row) => row.id === briefDesign.dataset.libraryBrief);
     if (starter?.prompt) { setWorkspace("design"); toggleAiDrawer(true); sendChat(starter.prompt); }
     return;
   }
@@ -5388,6 +7987,42 @@ function onGlobalClick(event) {
   const deleteDesign = event.target.closest("[data-library-delete]");
   if (deleteDesign) { deleteDesignById(deleteDesign.dataset.libraryDelete); return; }
 
+  const designOpenReference = event.target.closest("[data-design-open-reference]");
+  if (designOpenReference) {
+    const id = designOpenReference.dataset.designOpenReference;
+    setWorkspace("engineering");
+    switchTab("references");
+    ensureReferences();
+    openReference(id);
+    return;
+  }
+  const designReplaceReference = event.target.closest("[data-design-replace-reference]");
+  if (designReplaceReference) {
+    REFERENCE.replaceTarget = designReplaceReference.dataset.designReplaceReference;
+    $("#designReference")?.click?.();
+    return;
+  }
+  const designDeleteReference = event.target.closest("[data-design-delete-reference]");
+  if (designDeleteReference) { deleteReferenceRecord(designDeleteReference.dataset.designDeleteReference); return; }
+
+  const reReference = event.target.closest("[data-re-open-reference]");
+  if (reReference) { openReverseReference(reReference.dataset.reOpenReference); return; }
+  const reAssetSave = event.target.closest("[data-re-save-asset]");
+  if (reAssetSave) { saveReverseAssetMetadata(reAssetSave.dataset.reSaveAsset, reAssetSave.closest("form")); return; }
+  const reMeasurement = event.target.closest("[data-re-correct-measurement]");
+  if (reMeasurement) {
+    correctReverseMeasurement(reMeasurement.dataset.reCorrectMeasurement,
+      reMeasurement.closest("form"));
+    return;
+  }
+  const reVisionReview = event.target.closest("[data-re-vision-review]");
+  if (reVisionReview) {
+    reviewReverseVision(reVisionReview.closest("form"));
+    return;
+  }
+  const reJobCancel = event.target.closest("[data-re-job-cancel]");
+  if (reJobCancel) { cancelReverseJob(reJobCancel.dataset.reJobCancel); return; }
+
   const tool = event.target.closest("[data-tool]");
   if (tool) {
     const action = tool.dataset.tool;
@@ -5400,6 +8035,17 @@ function onGlobalClick(event) {
     else if (action === "add-reference") $("#designReference")?.click?.();
     return;
   }
+  const engAction = event.target.closest("[data-engineering-action]");
+  if (engAction) { runEngineeringAction(engAction.dataset.engineeringAction); return; }
+  const assemblyPart = event.target.closest("[data-assembly-part]");
+  if (assemblyPart) {
+    ENGINEERING.selectedPart = assemblyPart.dataset.assemblyPart;
+    selectPartByName(ENGINEERING.selectedPart);
+    renderAssembly();
+    return;
+  }
+  const highlight = event.target.closest("[data-engineering-highlight]");
+  if (highlight) { highlightIssueParts(highlight.dataset.engineeringHighlight); return; }
   if (event.target.closest("[data-close-movement]")) { hideModal("movementModal"); return; }
   if (event.target.closest("[data-close-history]")) { hideModal("historyModal"); return; }
   if (event.target.closest("[data-close-compare]")) { hideModal("compareModal"); return; }
@@ -5474,7 +8120,13 @@ function onGlobalClick(event) {
     return;
   }
   if (event.target.closest("[data-clear-preview]")) { clearCandidatePreview(); return; }
-  if (event.target.closest("[data-undo-candidate]")) { undoTurn(); return; }
+  if (event.target.closest("[data-arm-rollback]")) { armCandidateRollback(); return; }
+  if (event.target.closest("[data-cancel-rollback]")) {
+    if (DESIGN.rollback) DESIGN.rollback.armed = false;
+    renderOptimisation();
+    return;
+  }
+  if (event.target.closest("[data-confirm-rollback]")) { confirmCandidateRollback(); return; }
   const candidate = event.target.closest("[data-apply-candidate]");
   if (candidate) { armCandidateApply(candidate.dataset.applyCandidate); return; }
   const previewCandidateButton = event.target.closest("[data-preview-candidate]");
@@ -5614,6 +8266,7 @@ function switchTab(name) {
   if (name === "critic" && !CRITIC.report && !CRITIC.loading) refreshCritic();
   if (name === "references") ensureReferences();
   if (name === "movement" && !MOVEMENT.catalog) loadMovementCatalog();
+  if (ENGINEERING_VIEWS.includes(name)) loadEngineeringViews(name);
 }
 
 /* --------------------------------------------------------------- viewer */
@@ -5916,6 +8569,7 @@ function requestRender(fast = false) {
 
 async function loadScene(initial = false) {
   const token = ++sceneToken;
+  const signature = sceneSignature(STATE);
   const requestedRevision = appliedRevision || Number(STATE?.revision || 0);
   try {
     if (initial) setLoading(true, "loading the mesh");
@@ -5923,7 +8577,8 @@ async function loadScene(initial = false) {
     if (token !== sceneToken) return;
     const received = Number(payload.revision || responseRevision(payload) || 0);
     if (requestedRevision && received && received !== requestedRevision) return;
-    lastSceneSig = sceneSignature(STATE);
+    lastSceneSig = signature;
+    pendingSceneSig = signature;
     prepareMesh(payload);
     renderGroupToggles(payload.tree || {});
     viewerEvent("watchcad:scene-changed", {
@@ -5938,6 +8593,7 @@ async function loadScene(initial = false) {
     });
     requestRender();
   } catch (error) {
+    if (token === sceneToken) pendingSceneSig = "";
     toast(`mesh load failed: ${error.message}`, true);
   } finally {
     if (initial) setLoading(false);
@@ -5951,7 +8607,8 @@ function sceneSignature(state) {
 
 function scheduleScene() {
   const signature = sceneSignature(STATE);
-  if (signature === lastSceneSig) return;
+  if (signature === pendingSceneSig) return;
+  pendingSceneSig = signature;
   clearTimeout(sceneTimer);
   sceneTimer = setTimeout(() => loadScene(false), 260);
 }
@@ -6155,7 +8812,7 @@ function setViewFromHash() {
   if (!window.location) return;
   const name = String(window.location.hash || "").replace("#", "").toLowerCase();
   if (["three", "dial", "crown", "gears", "layers",
-    "front", "rear", "left", "right", "top", "bottom"].includes(name)) setView(name);
+    "front", "rear", "left", "right", "top", "bottom", "section", "exploded"].includes(name)) setView(name);
 }
 
 function setView(name) {
@@ -6183,6 +8840,13 @@ function setView(name) {
     V.yaw = -Math.PI / 2;
     V.pitch = 0.10;
     setExplodeValue(100, false);
+  } else if (name === "section") {
+    V.yaw = -Math.PI / 2;
+    V.pitch = 0.02;
+  } else if (name === "exploded") {
+    V.yaw = -1.10;
+    V.pitch = 0.32;
+    setExplodeValue(100, false);
   } else if (name === "reset") {
     // Fit only: keep the current orientation.
   } else {
@@ -6193,6 +8857,13 @@ function setView(name) {
   keepSelectionVisible();
   updateLayerInfo();
   viewerEvent("watchcad:view", { name });
+  if (["front", "rear", "section", "exploded"].includes(name)) {
+    // Assembly reports keep the descriptor under `assembly`; older cached
+    // reports may expose the manifest array at the top level.
+    const views = (INTEL.assembly?.assembly?.views || INTEL.assembly?.views || []);
+    const manifest = views.find((view) => view.id === name) || { id: name };
+    viewerEvent("watchcad:assembly-view", { view: manifest });
+  }
   emitVisibilityState();
   viewerEvent("watchcad:explode", { value: V.explode });
   requestRender();
@@ -6479,10 +9150,19 @@ try {
       get CHAT() { return CHAT; },
       get AGENT() { return AGENT; },
       get DESIGN() { return DESIGN; },
+      get LIBRARY() { return LIBRARY; },
+      get ENGINEERING() { return ENGINEERING; },
+      get REFERENCE() { return REFERENCE; },
+      get INTEL() { return INTEL; },
+      // Read-only evidence diagnostics; mutations go through explicit API calls.
+      get RE() { return RE; },
       get V() { return V; },
+      // Deterministic reset used by browser integration tests and automation.
+      setStarter: (starterId) => createDesignFromStarter(starterId),
       modes: AGENT_MODES.slice(),
     }),
   });
+  window.setStarter = (starterId) => createDesignFromStarter(starterId);
 } catch { /* non-browser harnesses run app.js in a bare VM context */ }
 
 boot();

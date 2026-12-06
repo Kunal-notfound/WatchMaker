@@ -49,6 +49,54 @@ class Mesh:
         self.verts = [(x * c - y * s, x * s + y * c, z) for x, y, z in self.verts]
         return self
 
+    def rotated(self, axis: str, degrees: float) -> "Mesh":
+        """Rotate baked vertices about a principal axis through the origin.
+
+        ``Mesh`` stores vertices in world/model millimetres; transforms are
+        applied once when the part is built.  Rotating after an off-origin
+        translation therefore rotates the part's position as well, which is why
+        complication builders rotate local geometry before translating it.
+        """
+        angle = math.radians(degrees)
+        c, s = math.cos(angle), math.sin(angle)
+        key = str(axis).lower()
+        if key == "z":
+            self.verts = [(x * c - y * s, x * s + y * c, z) for x, y, z in self.verts]
+        elif key == "y":
+            self.verts = [(x * c + z * s, y, -x * s + z * c) for x, y, z in self.verts]
+        elif key == "x":
+            self.verts = [(x, y * c - z * s, y * s + z * c) for x, y, z in self.verts]
+        else:
+            raise ValueError(f"unsupported rotation axis {axis!r}")
+        self.normals = None
+        return self
+
+    def constrain_z(self, *, min_z: float | None = None,
+                    max_z: float | None = None) -> "Mesh":
+        """Move a finished part into a Z interval after all rotations.
+
+        Rotated complications can grow in Z far beyond their local profile.  A
+        post-transform clamp keeps the *actual* mesh bounds inside the crystal
+        and case envelopes instead of relying on a nominal local thickness.
+        """
+        if self.verts and (min_z is not None or max_z is not None):
+            box = self.bounds()
+            low, high = box["min"][2], box["max"][2]
+            if min_z is not None and max_z is not None and high - low > max_z - min_z + 1e-9:
+                raise MeshValidationError(
+                    f"{self.name}: height {high - low:.3f} mm exceeds the available interval")
+            shift = 0.0
+            if max_z is not None and high > max_z:
+                shift = max_z - high
+            if min_z is not None and low + shift < min_z:
+                shift = min_z - low
+            if shift:
+                self.translated(dz=shift)
+                self.meta = dict(self.meta or {})
+                self.meta["z_constrained_mm"] = round(shift, 4)
+                self.meta["z_limits_mm"] = [min_z, max_z]
+        return self
+
     def scaled(self, k: float) -> "Mesh":
         self.verts = [(x * k, y * k, z * k) for x, y, z in self.verts]
         return self
@@ -308,6 +356,134 @@ def extrude(poly: list[tuple[float, float]], z0: float, z1: float,
 def box(x0, y0, z0, x1, y1, z1) -> Mesh:
     poly = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
     return extrude(poly, z0, z1, "box")
+
+
+def _ring_points(cx: float, cy: float, radius: float, segments: int) -> list[tuple[float, float]]:
+    return [(cx + radius * math.cos(2 * math.pi * i / segments),
+             cy + radius * math.sin(2 * math.pi * i / segments))
+            for i in range(segments)]
+
+
+def _cross_2d(a: tuple[float, float], b: tuple[float, float],
+              c: tuple[float, float]) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _circumcircle(a: tuple[float, float], b: tuple[float, float],
+                  c: tuple[float, float]) -> tuple[tuple[float, float], float] | None:
+    determinant = 2.0 * (a[0] * (b[1] - c[1]) + b[0] * (c[1] - a[1])
+                         + c[0] * (a[1] - b[1]))
+    if abs(determinant) < 1e-12:
+        return None
+    a2 = a[0] * a[0] + a[1] * a[1]
+    b2 = b[0] * b[0] + b[1] * b[1]
+    c2 = c[0] * c[0] + c[1] * c[1]
+    ux = (a2 * (b[1] - c[1]) + b2 * (c[1] - a[1]) + c2 * (a[1] - b[1])) / determinant
+    uy = (a2 * (c[0] - b[0]) + b2 * (a[0] - c[0]) + c2 * (b[0] - a[0])) / determinant
+    return (ux, uy), (ux - a[0]) ** 2 + (uy - a[1]) ** 2
+
+
+def _delaunay_2d(points: list[tuple[float, float]]) -> list[tuple[int, int, int]]:
+    """Deterministic Bowyer-Watson triangulation of the boundary vertex set."""
+    if len(points) < 3:
+        return []
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    span = max(max(xs) - min(xs), max(ys) - min(ys), 1.0)
+    mid_x, mid_y = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
+    size = span * 20.0
+    all_points = list(points) + [
+        (mid_x - size, mid_y - size), (mid_x + size, mid_y - size),
+        (mid_x, mid_y + size),
+    ]
+    original = len(points)
+    triangles = [(original, original + 1, original + 2)]
+    for index, point in enumerate(points):
+        bad: list[tuple[int, int, int]] = []
+        kept: list[tuple[int, int, int]] = []
+        for triangle in triangles:
+            circle = _circumcircle(*(all_points[i] for i in triangle))
+            if circle and math.hypot(point[0] - circle[0][0],
+                                     point[1] - circle[0][1]) ** 2 < circle[1] - 1e-9:
+                bad.append(triangle)
+            else:
+                kept.append(triangle)
+        edges: dict[tuple[int, int], None] = {}
+        for a, b, c in bad:
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (min(u, v), max(u, v))
+                if key in edges:
+                    del edges[key]
+                else:
+                    edges[key] = None
+        triangles = kept
+        for u, v in edges:
+            triangles.append((u, v, index))
+    return [triangle for triangle in triangles if all(i < original for i in triangle)]
+
+
+def perforated_disc(radius: float, holes: list[tuple[float, float, float]],
+                    z0: float, z1: float, segments: int = 64,
+                    hole_segments: int = 20, name: str = "perforated_disc") -> Mesh:
+    """A solid disc with real circular apertures.
+
+    This is a presentation-grade triangulated plate: the caps come from a
+    deterministic Delaunay triangulation of the outer and hole boundary rings,
+    and every boundary ring gets an explicit cylindrical wall.  It is not a
+    B-rep with tolerance-filtered circular faces, but the openings are actual
+    holes in the exported mesh rather than painted overlays.
+    """
+    radius = float(radius)
+    if radius <= 0 or z1 <= z0:
+        raise MeshValidationError("perforated_disc requires positive radius and thickness")
+    seg = max(12, int(segments))
+    hseg = max(8, int(hole_segments))
+    rings = [(0.0, 0.0, radius, seg)]
+    for cx, cy, hole_r in holes:
+        hole_r = float(hole_r)
+        if hole_r <= 0 or math.hypot(cx, cy) + hole_r >= radius - 1e-6:
+            raise MeshValidationError(f"hole {cx, cy, hole_r} is not inside the disc")
+        rings.append((float(cx), float(cy), hole_r, hseg))
+    points: list[tuple[float, float]] = []
+    for cx, cy, ring_r, count in rings:
+        points += _ring_points(cx, cy, ring_r, count)
+    triangles = _delaunay_2d(points)
+    outer_end = seg
+    caps: list[tuple[int, int, int]] = []
+    for a, b, c in triangles:
+        p_a, p_b, p_c = points[a], points[b], points[c]
+        area = _cross_2d(p_a, p_b, p_c) / 2.0
+        if abs(area) < 1e-9:
+            continue
+        centroid = ((p_a[0] + p_b[0] + p_c[0]) / 3.0,
+                    (p_a[1] + p_b[1] + p_c[1]) / 3.0)
+        if math.hypot(*centroid) > radius:
+            continue
+        if any(math.hypot(centroid[0] - cx, centroid[1] - cy) < hole_r
+               for cx, cy, hole_r, _ in rings[1:]):
+            continue
+        if area < 0:
+            b, c = c, b
+        caps.append((a, c, b))
+        caps.append((a + len(points), b + len(points), c + len(points)))
+    if not caps:
+        raise MeshValidationError("perforated_disc produced no valid cap triangles")
+
+    verts: list[Vec] = [(x, y, z0) for x, y in points]
+    verts += [(x, y, z1) for x, y in points]
+    faces = list(caps)
+    cursor = 0
+    for _, _, _, count in rings:
+        # Outer walls follow CCW; hole walls follow CW so both face outward.
+        indices = list(range(cursor, cursor + count))
+        if cursor:
+            indices.reverse()
+        for i, a in enumerate(indices):
+            b = indices[(i + 1) % count]
+            faces += [(a, b, b + len(points)), (a, b + len(points), a + len(points))]
+        cursor += count
+    return ensure_outward(Mesh(name, verts, faces))
+
 
 
 def rounded_slab(width: float, length: float, thickness: float, radius: float,
@@ -751,6 +927,31 @@ def _uv_coords(m: Mesh) -> list[tuple[float, float]]:
     return out
 
 
+def _motion_extras(mesh: Mesh) -> dict | None:
+    """Export presentation-only motion hints from a mesh's metadata."""
+    raw = getattr(mesh, "meta", {}).get("motion")
+    if not isinstance(raw, dict):
+        return None
+    def number(value, default=0.0):
+        try:
+            return round(float(value), 6)
+        except (TypeError, ValueError):
+            return default
+    return {
+        "kind": str(raw.get("kind") or "rotate"),
+        "axis": [number(value) for value in
+                 (list(raw.get("axis") or [0, 0, 1]) + [0, 0, 1])[:3]],
+        "rate_deg_s": number(raw.get("rate_deg_s")),
+        "phase_deg": number(raw.get("phase_deg")),
+        "amplitude_deg": number(raw.get("amplitude_deg")),
+        "frequency_hz": number(raw.get("frequency_hz")),
+        "center_mm": [number(value) for value in
+                      (list(raw.get("center_mm") or [0, 0, 0]) + [0, 0, 0])[:3]],
+        "status": str(raw.get("status") or "inferred"),
+        "note": str(raw.get("note") or "")[:240],
+    }
+
+
 def to_gltf(meshes: list[Mesh], name: str = "watch",
             extras: dict | None = None) -> dict:
     """Single-file glTF 2.0 with one node, mesh and material per part.
@@ -849,8 +1050,12 @@ def to_gltf(meshes: list[Mesh], name: str = "watch",
                            "TEXCOORD_0": uv_acc},
             "indices": idx_acc,
             "material": len(materials) - 1}]})
+        node_extras = {"role": m.role, "watch_material": m.material}
+        motion = _motion_extras(m)
+        if motion:
+            node_extras["motion"] = motion
         nodes.append({"mesh": len(gl_meshes) - 1, "name": m.name,
-                      "extras": {"role": m.role, "watch_material": m.material}})
+                      "extras": node_extras})
 
     buf = b"".join(chunks)
     return {

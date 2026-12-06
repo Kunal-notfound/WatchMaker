@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import math
 
-from . import gears
+from . import custom_geometry, gears
 from .modules import MODULES, compose
 from .schema import Spec
 
@@ -37,6 +37,10 @@ def verify(spec: Spec, scene: dict | None = None) -> list[dict]:
     checks += _geometry_checks(spec, scene, train, stack)
     if scene:
         checks += _scene_checks(spec, scene, stack)
+    if spec.get("custom.parts"):
+        checks += _custom_checks(spec, scene)
+    if spec.get("custom.features"):
+        checks += _brep_feature_checks(spec, scene)
     if spec.get("movement.kind") == "mechanical":
         checks += _kinematics_checks(spec, train)
         checks += _energy_checks(spec, train, barrel, torque)
@@ -249,7 +253,7 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
     # Crown, pushers, lugs, spring bars and strap legitimately protrude.
     internal = [p for p in parts
                 if p.role in ("case", "dial", "hand", "movement", "complication",
-                              "crystal", "gasket")
+                              "crystal", "gasket", "custom")
                 and not p.name.startswith(("crown", "pusher", "lug", "spring_bar",
                                            "strap", "buckle"))]
     d = float(spec.get("case.diameter_mm") or 40)
@@ -362,6 +366,146 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
                      "Dial, crystal and movement references agree", not ref_errors,
                      "calculated", "references consistent" if not ref_errors
                      else "; ".join(ref_errors), fix=fix))
+
+    # --- assembly-structure invariants -------------------------------------
+    crystal_bottom = crystal.bounds()["min"][2] if crystal is not None else float(
+        stack.get("z_crystal_bottom", t))
+    crystal_conflicts = []
+    for part in parts:
+        if part.role not in ("movement", "complication", "hand", "dial", "custom"):
+            continue
+        if part.meta.get("enclosure") == "above_crystal":
+            continue  # an explicit above-crystal presentation enclosure
+        if part.name.startswith("rehaut"):
+            continue  # the dial rehaut is the crystal's retaining shoulder
+        box = part.bounds()
+        if box["max"][2] > crystal_bottom - 0.05:
+            crystal_conflicts.append(
+                f"{part.name} reaches z={box['max'][2]:.2f} mm")
+    out.append(check("geometry.crystal_clearance", "geometry",
+                     "Movement, complications, dial and hands clear the sapphire",
+                     not crystal_conflicts, "calculated",
+                     f"{crystal_bottom:.2f} mm crystal underside with a 0.05 mm minimum gap"
+                     if not crystal_conflicts else "; ".join(crystal_conflicts[:6]),
+                     fix=None if not crystal_conflicts else
+                     {"message": "lower the offending part or add a designed above-crystal enclosure"}))
+
+    complication_ids = set(spec.get("movement.complications") or {})
+    enclosed_ids = {"triple-axis-tourbillon", "music-box"} & complication_ids
+    if enclosed_ids:
+        dial_bottom = float(stack.get("z_dial_bottom", 16.95))
+        movement_top = float(stack.get("z_movement_top", 5.8))
+        enclosed_parts = [p for p in parts
+                          if p.meta.get("enclosure") == "under_dial_aperture"]
+        aperture = by_name.get("aperture_bezel_1")
+        enclosure_errors = []
+        if aperture is None:
+            enclosure_errors.append("dial has no real aperture bezel")
+        if len(enclosed_parts) < 2:
+            enclosure_errors.append("complication enclosure frame is missing")
+        for part in enclosed_parts:
+            box = part.bounds()
+            if box["max"][2] > dial_bottom + 0.05:
+                enclosure_errors.append(f"{part.name} crosses the dial plane")
+            if box["min"][2] < movement_top - 0.20:
+                enclosure_errors.append(f"{part.name} crosses the movement plane")
+        out.append(check("geometry.complication_enclosure", "geometry",
+                         "Complications are enclosed below a real dial aperture",
+                         not enclosure_errors, "calculated",
+                         f"{len(enclosed_ids)} enclosed module(s) under the dial"
+                         if not enclosure_errors else "; ".join(enclosure_errors[:6]),
+                         fix=None if not enclosure_errors else
+                         {"message": "rebuild the module below the dial aperture rather than pushing it through the crystal"}))
+
+        transform_errors = []
+        for part in parts:
+            if not (part.name.startswith("tourbillon_")
+                    or part.name.startswith("music_box_")):
+                continue
+            axis = part.meta.get("rotation_axis")
+            centre = part.meta.get("centre_xy_mm")
+            if axis is not None and (
+                    len(axis) != 3 or not all(math.isfinite(v) for v in axis)
+                    or math.sqrt(sum(v * v for v in axis)) < 0.5):
+                transform_errors.append(f"{part.name} has an invalid rotation axis")
+            if centre is not None and (
+                    len(centre) != 2 or not all(math.isfinite(v) for v in centre)):
+                transform_errors.append(f"{part.name} has an invalid mounting centre")
+        out.append(check("geometry.complication_transforms", "geometry",
+                         "Rotated complications declare valid axes and centres",
+                         not transform_errors, "calculated",
+                         "all rotated modules declare finite transforms"
+                         if not transform_errors else "; ".join(transform_errors[:6]),
+                         fix=None if not transform_errors else
+                         {"message": "declare a finite axis and mounting centre for every rotated complication"}))
+
+    if mechanical:
+        seats = [p for p in parts if p.name.startswith("bearing_seat_")]
+        arbors = [p for p in parts if p.name.startswith("arbor_")]
+        jewels = [p for p in parts if p.name.startswith("jewel_")]
+        pivots = [p for p in parts if p.name.startswith("pivot_")]
+        frames = [p for p in parts if p.name.startswith("support_frame_")]
+        bridges = [p for p in parts if p.name.endswith("_bridge")
+                   and p.role == "movement"]
+        structure_errors = []
+        plate_meta = by_name.get("mainplate").meta if "mainplate" in by_name else {}
+        if plate_meta.get("structure") != "perforated_mainplate":
+            structure_errors.append("mainplate is not a drilled plate")
+        if "mainplate_rim" not in names:
+            structure_errors.append("mainplate rim is missing")
+        if min(len(seats), len(arbors), len(jewels), len(pivots), len(frames)) < 5:
+            structure_errors.append("bearing/arbor/jewel/pivot/frame sets are incomplete")
+        if len(bridges) < 2:
+            structure_errors.append("movement bridges are missing")
+        out.append(check("geometry.movement_structure", "geometry",
+                         "Movement has a perforated plate, bearing seats and bridges",
+                         not structure_errors, "calculated",
+                         f"{len(seats)} seats, {len(arbors)} arbors, {len(bridges)} bridges"
+                         if not structure_errors else "; ".join(structure_errors),
+                         fix=None if not structure_errors else
+                         {"message": "build a dimensioned plate and tie every wheel pivot to a bridge"}))
+
+        mount_errors = []
+        mounted = [p for p in parts if p.meta.get("mount_node")]
+        for part in mounted:
+            node = part.meta["mount_node"]
+            seat = by_name.get(f"bearing_seat_{node}")
+            frame = by_name.get(f"support_frame_{node}")
+            if seat is None or frame is None:
+                mount_errors.append(f"{part.name} has no support for {node}")
+                continue
+            centre = part.meta.get("mount_xy_mm")
+            seat_box = seat.bounds()
+            seat_centre = [(seat_box["min"][i] + seat_box["max"][i]) / 2
+                           for i in (0, 1)]
+            if not centre or len(centre) != 2 or any(
+                    abs(centre[i] - seat_centre[i]) > 0.05 for i in (0, 1)):
+                mount_errors.append(f"{part.name} is off its bearing centre")
+            axis = part.meta.get("mount_axis")
+            if not axis or len(axis) != 3 or math.sqrt(
+                    sum(float(v) ** 2 for v in axis)) < 0.5:
+                mount_errors.append(f"{part.name} has no valid axis")
+        out.append(check("geometry.gear_mounting", "geometry",
+                         "Every generated gear is centred on a real bearing",
+                         not mount_errors, "calculated",
+                         f"{len(mounted)} gear(s) mounted on bearing seats"
+                         if not mount_errors else "; ".join(mount_errors[:6]),
+                         fix=None if not mount_errors else
+                         {"message": "align the gear centre and axis with a bearing seat"}))
+
+    case_errors = []
+    case_required = ["case_mid", "bezel", "caseback", "crystal_gasket",
+                     "movement_ring", "movement_seat", "case_inner_wall"]
+    case_required += [f"case_mount_post_{i}" for i in range(1, 5)]
+    case_required += [f"case_mount_screw_{i}" for i in range(1, 5)]
+    case_errors += [name for name in case_required if name not in names]
+    out.append(check("geometry.case_enclosure", "geometry",
+                     "Case has walls, bezel, back, secured movement and crystal seal",
+                     not case_errors, "calculated",
+                     "case enclosure complete" if not case_errors else
+                     "missing: " + ", ".join(case_errors),
+                     fix=None if not case_errors else
+                     {"message": "complete the metal case before exporting the assembly"}))
     return out
 
 
@@ -525,4 +669,109 @@ def _physical_checks(spec) -> list[dict]:
                          "estimated",
                          f"{len(comps['ids'])} modules, {comps['height_mm']:.2f} mm stack, "
                          f"{comps['draw_uW']:.2f} uW draw"))
+    return out
+
+
+def _brep_feature_checks(spec: Spec, scene: dict | None) -> list[dict]:
+    """Validate canonical B-rep feature documents and their built solids."""
+    from . import brep  # noqa: PLC0415 - no OCP import unless features exist
+
+    raw = spec.get("custom.features") or {}
+    out: list[dict] = []
+    issues = brep.validate_feature_document(raw)
+    errors = [item for item in issues if item.get("level") == "error"]
+    out.append(check("geometry.brep_features", "geometry",
+                     "B-rep feature documents are valid", not errors,
+                     "calculated",
+                     f"{len(raw)} analytic feature(s) validated" if not errors
+                     else "; ".join(item["message"] for item in errors[:6]),
+                     fix=None if not errors else
+                     {"path": "custom.features",
+                      "message": "fix or remove the invalid B-rep feature record"}))
+    if errors:
+        return out
+    roots = brep.feature_roots(raw)
+    if scene is not None:
+        produced = {getattr(p, "meta", {}).get("brep_feature_id")
+                    for p in (scene.get("parts") or [])
+                    if getattr(p, "meta", {}).get("brep_feature")}
+        missing = [root for root in roots if root not in produced]
+        out.append(check("geometry.brep_scene", "geometry",
+                         "Every B-rep feature root produced viewport geometry",
+                         not missing, "calculated",
+                         f"{len(produced)} feature root mesh(es) present"
+                         if not missing else
+                         "missing meshes: " + ", ".join(sorted(missing)[:6]),
+                         fix=None if not missing else
+                         {"message": "rebuild the scene; B-rep roots must tessellate"}))
+    if brep.available():
+        try:
+            parts, _ = brep.build_feature_document(raw)
+            invalid = [part.name for part in parts if not part.valid
+                       or not math.isfinite(part.volume_mm3)
+                       or part.volume_mm3 <= 0.0]
+            out.append(check("geometry.brep_solids", "geometry",
+                             "B-rep feature roots build as valid solids",
+                             not invalid, "calculated",
+                             f"{len(parts)} solid(s) built and measured"
+                             if not invalid else
+                             "invalid solid(s): " + ", ".join(sorted(invalid)[:6]),
+                             fix=None if not invalid else
+                             {"message": "adjust the feature inputs or parameters"}))
+        except Exception as exc:  # noqa: BLE001 - report a real kernel failure
+            out.append(check("geometry.brep_solids", "geometry",
+                             "B-rep feature roots build as valid solids",
+                             False, "calculated",
+                             f"{type(exc).__name__}: {exc}",
+                             fix={"message": "fix the feature graph and parameters"}))
+    return out
+
+
+def _custom_checks(spec: Spec, scene: dict | None) -> list[dict]:
+    raw = spec.get("custom.parts") or {}
+    out: list[dict] = []
+    issues = custom_geometry.validate_parts(raw)
+    errors = [item for item in issues if item.get("level") == "error"]
+    out.append(check("geometry.custom_parts", "geometry",
+                     "Authored custom parts are valid", not errors,
+                     "calculated",
+                     f"{len(raw)} authored part(s) validated" if not errors
+                     else "; ".join(item["message"] for item in errors[:6]),
+                     fix=None if not errors else
+                     {"path": "custom.parts",
+                      "message": "fix or remove the invalid authored part record"}))
+    if not scene:
+        return out
+    scene_parts = [p for p in (scene.get("parts") or [])
+                   if getattr(p, "meta", {}).get("custom_part")]
+    missing = [pid for pid in raw if not any(
+        p.meta.get("custom_id") == pid for p in scene_parts)]
+    out.append(check("geometry.custom_scene", "geometry",
+                     "Every authored part produced geometry", not missing,
+                     "calculated",
+                     f"{len(scene_parts)} authored mesh(es) present" if not missing
+                     else "missing meshes: " + ", ".join(sorted(missing)[:6]),
+                     fix=None if not missing else
+                     {"message": "rebuild the scene; authored parts must produce deterministic meshes"}))
+    floating = []
+    for part in scene_parts:
+        meta = getattr(part, "meta", {}) or {}
+        if meta.get("enclosure") == "above_crystal":
+            continue
+        box = part.bounds()
+        # Under-crystal custom parts should have an explicit anchor or be
+        # entirely above the caseback and below the crystal underside.
+        zmin, zmax = box["min"][2], box["max"][2]
+        crystal_bottom = float((spec.get("derived.stack") or {}).get("z_crystal_bottom", 99.0))
+        if zmax > crystal_bottom - 0.05 and meta.get("enclosure") != "above_crystal":
+            floating.append(f"{part.name} breaches the crystal underside")
+        if zmin < -0.25:
+            floating.append(f"{part.name} extends below the caseback")
+    out.append(check("geometry.custom_enclosure", "geometry",
+                     "Authored parts respect the case and crystal envelope",
+                     not floating, "calculated",
+                     "authored parts stay within the declared envelope" if not floating
+                     else "; ".join(floating[:6]),
+                     fix=None if not floating else
+                     {"message": "adjust z_anchor/z_offset or place the part in an explicit above-crystal enclosure"}))
     return out

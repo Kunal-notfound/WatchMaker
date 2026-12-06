@@ -13,16 +13,32 @@ spec, the geometry, the checks and the production package.
 ```
 
 `watchcad` implements the project brief in `Watch_CAD_Project_Spec.docx` as a
-local-first studio: a Python standard-library engine with no third-party
-packages, plus a browser UI served from the same process. An LLM is optional
-and can only propose spec patches; every dimension, tooth count, stack height
-and mesh vertex comes from deterministic code.
+local-first studio: a standard-library Python core for the canonical spec,
+solver, meshes, verification and production package, plus a browser UI served
+from the same process. An LLM is optional and can only propose spec patches;
+every dimension, tooth count, stack height and mesh vertex comes from
+deterministic code.
+
+The mesh path always works without dependencies. When the optional CadQuery /
+OpenCascade backend is installed, the same solved assembly is also emitted as
+genuine AP214/AP242 B-rep STEP, and typed feature documents author editable
+solids with booleans, fillets, chamfers, shells and holes. The faceted STEP
+writer remains available as an explicitly labelled fallback.
 
 ---
 
 ## Quick start
 
-Requirements: Python 3.11+ and a browser. Nothing to install.
+Requirements: Python 3.11+ and a browser. The core installs and runs with no
+third-party packages. Genuine editable STEP needs the optional B-rep backend:
+
+```bash
+python3 -m pip install "watchcad[brep]"     # CadQuery 2.8 / OpenCascade
+# or: python3 -m pip install "cadquery>=2.8,<3"
+```
+
+Without it the studio still runs and reports STEP honestly as a faceted
+fallback, never as parametric CAD.
 
 ```bash
 cd watch_proj
@@ -41,11 +57,14 @@ python3 -m watchcad export dress.json --format pdf -o out/dress.pdf
 Run the test suite:
 
 ```bash
-python3 -m unittest discover -s tests -v     # 161 tests, ~54 s
+python3 -m unittest discover -s tests -v     # 366 tests, ~345 s
 
 # browser smoke test (Node 18+, no npm packages)
 python3 -m watchcad serve --port 8766 &
 node tests/ui_smoke.js                        # boot, chat, undo, focus/critic, movements, Pareto lab, preview/rollback
+
+# real Firefox integration suite
+node tests/browser_integration.js             # real GLB/Three.js, workspaces, benchmarks, metrology, full reverse-engineering workflow
 ```
 
 Optional editable install:
@@ -73,16 +92,51 @@ examples. They all solve with **0 failures**:
 
 The generated specs are in [`examples/`](examples/).
 
+### Default design and advanced benchmarks
+
+A fresh launch opens the **Opera Vantara Green Camo** (`jacob-opera-vantara`),
+a detailed 49 mm luxury piece with a triple-axis tourbillon, rotating scene
+carrier, twin music-box drums, pinned cylinders, comb, governor, apertures and
+a layered gem-setting motif. It is the default because it exercises the whole
+pipeline at once: movement, complications, materials, B-rep scene export and
+the linked editor.
+
+The My Designs gallery also exposes three original advanced benchmarks that are
+kept separate from the five source-grounded starters:
+
+| id | benchmark | why it exists |
+|---|---|---|
+| `original-w16-automaton` | W16 automaton | independent 16-cylinder crank-slider study |
+| `original-celestial-orrery` | Celestial orrery | planetary gear train and rotating display |
+| `bugatti-chiron-tourbillon` | Bugatti Chiron Tourbillon | 55 × 44 mm benchmark with an independent W16 automaton, twin turbo elements and four editable B-rep suspension springs |
+
+The Chiron benchmark records its public facts (`JCAM37`, 578 components, 51
+jewels, 60-hour reserve, 21,600 vph, 30° flying tourbillon, 55 × 44 mm, 22 mm,
+30 m, 72 pieces) but its internal geometry is an independent schematic study,
+not manufacturer CAD. The round faceted case is an explicit approximation of
+the rectangular watch.
+
 ### The studio
 
-- **Three workspaces, one specification.** The top bar switches between
-  **Design Studio**, **Engineering Studio** and **Optimisation Lab**. The
-  central viewport never moves: every workspace edits the same solved spec and
-  the same Three.js preview. Design Studio is the default, visual surface;
+- **Six named workspaces, one specification.** The top bar switches between
+  **Design Studio**, **Engineering Studio**, **Optimisation Lab**, **My Designs**,
+  **Settings** and **Reverse Engineering** (shortcuts `1`–`6`). The central
+  viewport never moves: the design workspaces edit the same solved spec and the
+  same Three.js preview. Design Studio is the default visual surface;
   Engineering Studio contains the full CAD tree, checks and package tools.
   The **Specs** and **AI agent** edge tabs stay docked beside their sidebars
   and slide them in and out smoothly in both directions: click to hide, click
   again to show.
+- **Reverse Engineering workbench.** Press `6` for the nine-stage physical
+  workbench: session-bound evidence with provenance, units, transforms and
+  component scope; shared calibration and measurement review; deterministic
+  features and reviewable vision proposals; cancellable jobs; bounded geometry
+  plans with alignment, comparison, approval, apply and exact rollback;
+  declared mechanical component/constraint graphs; validation, explicit final
+  commit and exact rollback. Vision and mesh evidence stay advisory, conflicts
+  are never averaged, and canonical mutations require explicit reviewed
+  authorization plus a revision fence. See
+  [`docs/REVERSE_ENGINEERING.md`](docs/REVERSE_ENGINEERING.md).
 - **Three.js PBR preview.** `/api/model.glb` is a binary glTF export of the
   solved assembly with UVs, vertex normals and PBR material extras. The browser
   renders it with physically based materials, image-based lighting from a
@@ -246,7 +300,7 @@ Locks survive prompts: parsing "make it 44 mm" against a spec with
 case.diameter_mm` in the result.
 
 Saved projects carry `schema_version`. `migrate_spec_dict()` upgrades older
-documents to `SCHEMA_VERSION = 3` additively: existing values are preserved and
+documents to `SCHEMA_VERSION = 4` additively: existing values are preserved and
 new fields come from current defaults, with a migration entry in the spec
 history. Nothing that was previously supplied is guessed or overwritten.
 
@@ -286,13 +340,35 @@ decorative drawing-only shapes. `watchcad/mesh.py` supplies UV-mapped lens,
 chamfer and arc-ring primitives; `watchcad/materials.py` is the one place for
 PBR finishes and nominal densities.
 
-These are **parametric mesh approximations**, not B-rep solids. Chamfers,
-curved crystals and knurls are generated deterministically and labelled as
-approximations; there are no booleans, fillet kernel, draft or screw threads.
+These scene meshes are **parametric approximations** used for real-time
+rendering and STL/OBJ/glTF output. Chamfers, curved crystals and knurls are
+generated deterministically and labelled as approximations.
+
+A second, optional path produces **genuine B-rep**. `watchcad/brep.py` builds
+analytic solids from the solved scene — gear outlines from real tooth counts
+and modules, revolved profiles for round parts, extruded outlines for prisms,
+and an honest axis-aligned `bounds` fallback for parts that cannot be recovered
+analytically. The default Vantara rebuilds 276 scene parts with 148 prisms,
+92 revolutions, 12 gears and 24 bounds solids. Typed feature documents
+(`custom.features`) add editable primitives, sweeps, springs, booleans,
+fillets, chamfers, shells and holes with an explicit dependency graph. A
+feature root is triangulated for the viewport from the same analytic solid that
+is written to STEP, so authored feature geometry cannot drift between the two.
+The scene B-rep is an analytic reconstruction for export; the real-time scene
+remains the deterministic mesh described above, and the `bounds` fallback is
+reported rather than hidden.
+
+STEP export uses AP214 with named products and colours, or AP242 as a single
+OCP compound. Exports are re-imported through OpenCascade and checked for solid
+count, validity and volume before `step_status.json` may claim B-rep
+availability. If the kernel or a valid build report is missing, the status is
+`unavailable` and the faceted writer remains the only STEP path.
+
 `watchcad/verify.py` checks missing/disconnected parts, positions, collisions,
-invalid dimensions, inconsistent references and generation failures in addition
-to the classic engineering checks. A scene can render convincingly and still be
-unmanufacturable — the verifier does not collapse that distinction into a badge.
+invalid dimensions, inconsistent references, generation failures and the B-rep
+layer in addition to the classic engineering checks. A scene can render
+convincingly and still be unmanufacturable — the verifier does not collapse
+that distinction into a badge.
 
 Rendering runs through Low/Medium/High presets. The server caches solved scenes
 per quality; GLB carries PBR information and UVs; the viewer reuses procedural
@@ -346,12 +422,17 @@ front is reported separately. No global or continuous optimum is claimed.
 
 ## Production package
 
-`watchcad build` writes ~65 files (about 7 MB for a mechanical design):
+`watchcad build` writes one versioned package per design (hundreds of files for
+the Vantara default because every assembly part gets its own mesh and, with the
+B-rep backend, its own editable STEP):
 
 ```text
 spec.json / spec.md          source of truth + readable summary
 model.stl .obj .gltf .glb    assembly meshes (glTF 2.0 with UVs/normals/PBR)
-parts/<part>.stl             one mesh per component (~114 parts by default)
+model.step                   genuine analytic B-rep assembly (AP214/AP242)
+model.faceted.step           explicit faceted triangles, never called editable CAD
+parts/<part>.stl             one mesh per component
+parts/<part>.step            one editable B-rep solid per component
 drawings/front.svg           front view
 drawings/section.svg         case section
 drawings/train.svg           gear train layout
@@ -364,13 +445,15 @@ test_plan.md                 bench tests mapped to the checks
 dfm.md                       design-for-manufacture notes
 verification.md              full layered check report
 checks.json                  machine-readable checks
-step_status.json             honest STEP availability status
+step_status.json             real kernel/schema/validation status
 manifest.json                sha256 of every file
 ```
 
-`step_status.json` reports STEP as **unavailable**: writing real STEP needs an
-OpenCASCADE-class kernel, which is out of scope for the zero-dependency core.
-No placeholder `.step` file is emitted.
+When CadQuery/OpenCascade is present and the built assembly re-imports with the
+expected valid solids and volume, `step_status.json` reports the backend,
+schema, part methods, validation and exported files. When it is absent or a
+round-trip fails, the status is `unavailable` and `model.step` is the faceted
+fallback with that fact recorded. No placeholder B-rep file is ever emitted.
 
 ---
 
@@ -483,14 +566,16 @@ or executable code. Each step is a validated tool call:
 
 | kind | tools |
 |---|---|
-| read | `get_current_spec`, `get_verification_report`, `inspect_component`, `get_component_context`, `critique_design`, `get_field_dependencies`, `compare_specs`, `get_design_history`, `inspect_geometry` |
-| act | `update_spec`, `apply_patch`, `run_solver`, `run_verification`, `build_package` |
+| read | `get_current_spec`, `get_verification_report`, `inspect_component`, `get_component_context`, `critique_design`, `get_field_dependencies`, `compare_specs`, `get_design_history`, `inspect_geometry`, `inspect_brep_features` |
+| act | `update_spec`, `apply_patch`, `run_solver`, `run_verification`, `build_package`, `add_brep_feature`, `update_brep_feature`, `remove_brep_feature` |
 
 Acting tools run on a shadow copy of the spec. The live design is replaced only
 after the solver and verifier have run, and a failed attempt is rolled back.
 Locked fields are refused by the tool executor itself, not merely by the prompt.
-The loop is bounded (three repair iterations by default, configurable) and every
-run reports the verification summary before and after the change.
+B-rep edits validate the dependency graph, remove dependants explicitly, rebuild
+the analytic solid and verify the feature document before any commit. The loop is
+bounded (three repair iterations by default, configurable) and every run reports
+the verification summary before and after the change.
 
 ### Component focus and the design critic
 
@@ -768,40 +853,67 @@ Some deliberate design choices:
 - **One canonical spec.** Quality tiers change rendering cost, not dimensions or
   verification; movement manufacturer data stays on the server and is served
   through the API.
-- **No fake STEP, no fake physics.** The package says what it cannot do.
+- **No fake STEP, no fake physics.** A B-rep file is emitted only after a real
+  kernel round-trip; the faceted fallback is labelled as triangles. The package
+  says what it cannot do.
 
 ---
 
 ## Honest limitations
 
-- **STEP is unavailable** without an OpenCASCADE-style kernel. STL/OBJ/glTF are
-  real meshes; the DXF is 2D geometry for drawings, not a solid model.
+- **Genuine STEP is conditional on the optional kernel.** With CadQuery/OCP
+  installed, `model.step` is an AP214/AP242 B-rep assembly that is re-imported
+  and validated; without it, the package falls back to `model.faceted.step` and
+  says so. The faceted file is triangles, never editable parametric CAD.
+- **Scene reconstruction is analytic, not manufacturer geometry.** 276 Vantara
+  scene parts rebuild as 148 prisms, 92 revolutions, 12 gears and 24
+  axis-aligned `bounds` solids. The bounds fallback is honest but coarse; it is
+  not a recovered CAD feature tree. Feature documents are editable B-rep, but
+  only the features a user or tool actually authors.
 - **Gear tooth profiles are presentation-grade** radial-cycloidal
-  approximations. Ratios are exact; contact stress, backlash and true involute
-  conjugate action are not modelled.
+  approximations. Ratios and centre distances are exact; phase alignment leaves
+  a meshing clearance. Contact stress, true involute conjugate action, wear and
+  lubrication are not modelled.
 - **Torque, spring and mass models are empirical** with documented constants.
   They are `estimated`, not validated against a specific calibre.
 - **Dial/aperture furniture is layered geometry, not boolean cuts.** Date,
   moonphase and sub-dial detail is built as frames, discs and rings above the
-  dial rather than by cutting a solid; no B-rep boolean operation is performed.
+  dial rather than by cutting the scene mesh. A B-rep feature document can cut
+  a solid, but the default scene does not do so.
 - **Movement coverage is deliberately small.** Four manufacturer-sourced
   calibres are included; a blank field stays UNKNOWN rather than being guessed.
   Live search is opt-in through `WATCHCAD_SEARCH_URL`, and a retrieved page is
   still text, not a validated datasheet. There is no general RAG corpus.
-- **No solid fillets, drafts, screw threads or B-rep booleans.** Deterministic
-  mesh chamfers, lens edges and knurls are generated, but they are visual
-  approximations, not manufacturing features. Jewels as bearings, lubrication,
-  escapement dynamics, FEA, tolerance Monte-Carlo and CAM toolpaths are absent.
-- **Assembly-wide interference is not proven.** Tooth outlines and scene-level
-  envelopes/clearances are checked, but there is no general part-vs-part mesh
-  intersection or swept-volume study.
+- **B-rep feature coverage is bounded.** Boxes, discs, tubes, frustums, spheres,
+  tori, extrusions, revolutions, gears, prisms, cones, domes, lenses, arc rings,
+  knurled and perforated discs, rounded slabs, sweeps and springs support
+  union/difference/intersection plus fillet, chamfer, shell and hole modifiers.
+  Screw threads, drafts, sheet-metal rules, assemblies with mating constraints,
+  CAM toolpaths and FEA remain absent.
+- **Kinematic presentation is not a timekeeping proof.** The movement, tourbillon
+  carriages, W16 crank-slider and music-box mechanisms have declared axes,
+  supports and presentation rates; the displayed speeds are intentionally
+  compressed for legibility. Rate, amplitude, escapement dynamics and power
+  reserve are `needs_test`.
+- **Assembly-wide interference is sampled, not proven.** Tooth outlines,
+  scene-level envelopes/clearances and the bounded AABB/triangle interference
+  and swept-volume reports are implemented, but sampling can miss a local
+  contact and there is no assembly-wide solid-kernel intersection or certified
+  clearance.
 - **Bench properties are `needs_test`.** Rate, amplitude, water resistance,
   shock, magnetism and thermal behaviour cannot be certified by this tool.
 - **The web UI is a Three.js GPU viewer with a software fallback.** It offers
-  PBR/IBL, shadows, orbit/pan/zoom, quality tiers, view presets, exploded views,
+  PBR/IBL, shadows, orbit/pan/zoom, quality tiers, front/rear/side/top/bottom/
+  section/exploded assembly views, a real clipping plane, exploded offsets,
   per-part picking and non-mutating candidate previews. The classic canvas
-  fallback is depth-sorted triangles. Neither has section planes, measurement
-  tools or distance-based LOD; quality tiers are performance hints only.
+  fallback is depth-sorted triangles and does not carry the live clipping view.
+  Neither renderer has on-model measurement tools or distance-based LOD; quality
+  tiers are performance hints only.
+- **The benchmark automata are original schematic studies.** The W16, orrery
+  and Chiron benchmarks are mechanically independent designs built from public
+  facts and generic horology; they are not manufacturer CAD, endorsements or
+  replicas. The Chiron's round faceted case approximates a 55 × 44 mm
+  rectangular case and is labelled as such.
 - **Conversations persist, but there are no user accounts.** Chat transcripts,
   design snapshots, tool events, summaries and design references live in the
   SQLite file (`out/watchcad.sqlite3` by default) and survive a restart. Session
@@ -829,7 +941,7 @@ Some deliberate design choices:
 The suite covers the parts that must not silently break:
 
 - schema defaults, round-trip, provenance, versions, locks, diff/patch,
-  validation and additive `v1 → v3` migration;
+  validation and additive `v1 → v4` migration;
 - exact gear ratios and bounded tooth outlines;
 - mesh volume/winding, UVs/PBR extras and all three mesh exporters;
 - material/finish centralisation, lens/chamfer/arc primitives, spec-driven
@@ -839,6 +951,11 @@ The suite covers the parts that must not silently break:
 - layered verdicts, failure fixes, complication conflicts;
 - four drawing views, SVG/DXF/PDF structure;
 - package contents, manifest hashes, STEP status, build cache;
+- B-rep feature graph validation, primitive/boolean/modifier builders,
+  AP214/AP242 export and re-import, default-scene analytic rebuild and honest
+  fallback status;
+- starter and benchmark catalogues, the separate benchmark API list, the
+  Chiron spec's eight feature records and its real GLB in the browser;
 - prompt parsing, preset coverage, locks and complication conflicts;
 - movement provenance, unknown fields, migration/validation, corrections,
   catalog search, envelope and structured compatibility;
@@ -857,6 +974,13 @@ The suite covers the parts that must not silently break:
   summarisation, reload, image handling, honest local fallback, model failure,
   message edit/regenerate/delete, SSE framing, conversation CRUD/search and
   settings secrecy;
+- reverse-engineering workbench: one project per canonical session, byte-preserving
+  assets and provenance, mesh role promotion rejection, STEP fail-closed
+  ingestion, unresolved measurement conflicts and explicit retirement, shared
+  metrology reuse, deterministic features, capped vision proposals with
+  report-level review, cancellable jobs, bounded geometry plans with approval
+  and exact rollback, declared mechanism graphs, validation, final commit and
+  rollback (`tests/test_phase{1,2,3,4,5}_reverse*.py`, browser sections 19–22);
 - CLI `new`, `verify` and `export`.
 
 The UI was exercised headlessly with Node against the real API (boot, chat SSE
@@ -865,9 +989,11 @@ chat approval, copilot brief, undo, number steppers, explode 0–250%, deep zoom
 per-part picking, component focus chip, the five-axis critic panel, critic fixes,
 movement filters/detail/proposal, Pareto scatter axes, frontier/dominated split,
 candidate inspection, confirmation, non-mutating 3-D preview and rollback,
-opaque materials, gear/layer views, zoom, projection sanity) and in real Firefox
-through Marionette (rendered screenshots, stepper click, copilot brief, hover +
-part selection, sidebar close/reopen with persistence, zero runtime errors).
+opaque materials, gear/layer views, zoom, projection sanity, the separate
+benchmark gallery and the Chiron creation path) and in real Firefox through
+WebDriver BiDi (actual Three.js GLB, pointer/keyboard paths, responsive widths,
+real API evidence ingestion, B-rep feature round trips and zero runtime errors).
+The suites assert rendered DOM/GLB state and do not take screenshots.
 
 ---
 

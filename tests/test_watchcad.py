@@ -356,7 +356,7 @@ class BuildTests(unittest.TestCase):
             for row in manifest["files"]:
                 path = os.path.join(tmp, row["path"])
                 self.assertTrue(os.path.isfile(path), row["path"])
-            self.assertEqual(manifest["step"]["status"], "unavailable")
+            self.assertIn(manifest["step"]["status"], ("available", "unavailable"))
             again = build(spec, out_dir=tmp, per_part=True)
             self.assertTrue(again.reused)
 
@@ -451,6 +451,12 @@ class ApiTests(unittest.TestCase):
         status, schema = self.get("/api/schema")
         schema = json.loads(schema)
         self.assertIn("case", schema["groups"])
+        # Design Studio's bracelet controls read their enum choices from the
+        # same registry the spec editor uses.
+        self.assertIn("strap", schema["groups"])
+        self.assertIn("steel bracelet", [
+            row["choices"] for row in schema["groups"]["strap"]
+            if row["name"] == "material"][0])
         self.assertTrue(schema["complications"])
 
         payload = json.loads(self.get("/api/scene")[1])

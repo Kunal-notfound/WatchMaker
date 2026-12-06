@@ -1,9 +1,25 @@
 # WatchMaker 2.0 — feature-gap report
 
 **Snapshot:** `4f53861` (local `main`, three commits ahead of `origin/main`;
-nothing pushed), plus **Increment A, Phases 1–4 and the frontend redesign** in
-the working tree (uncommitted). 232 Python tests, the Node UI smoke suite and
-the real-browser integration suite pass on this tree.
+nothing pushed), plus **Increment A, Phases 1–4, the frontend redesign, the
+complete nine-stage reverse-engineering workbench, genuine B-rep CAD and the
+advanced benchmark gallery** in the working tree (uncommitted). The Python
+suite, the Node UI smoke suite and the real-browser integration suite pass on
+this tree; nothing was committed, pushed or screenshotted.
+
+**B-rep and benchmark layer added:** `watchcad/brep.py` builds a typed analytic
+feature graph through CadQuery 2.8 / OpenCascade 7.9. It exports genuine AP214
+and AP242 STEP, re-imports the result through the same kernel and validates
+solid count, validity and volume before the package may claim B-rep. Typed
+feature documents (`custom.features`) support primitives, extrusions,
+revolutions, gears, sweeps, springs, booleans, fillets, chamfers, shells and
+holes. `model.step` is now the B-rep assembly when the optional backend is
+present; `model.faceted.step` remains the explicitly labelled triangle fallback.
+The default Opera Vantara rebuilds 276 scene parts (148 prism, 92 revolve, 12
+gear, 24 honest `bounds`) and re-imports 276 valid solids. The My Designs gallery keeps
+five source-grounded starters separate from three original advanced benchmarks,
+including the independent Bugatti Chiron W16 study with four editable B-rep
+suspension springs.
 
 **Implementation log:** Increments A and Phases 1–4 are implemented in the
 working tree. The scorecard rows for the affected areas are updated to ✅ or ◐
@@ -30,6 +46,21 @@ the existing `solve -> build_scene -> verify -> Studio.commit` pipeline, and no
 `web/` file was changed. See `docs/PHASE2_RECONSTRUCTION.md` and
 `docs/PHASE3_ENGINEERING.md` for details, limitations and reproducible examples.
 
+**Reverse-engineering workbench added (all five phases of the dedicated
+workbench):** `reverse_engineering.py`, `vision.py`, `reverse_jobs.py`,
+`reverse_geometry.py`, `mechanics.py`, `re_validation.py`, additive
+`re_projects` / `re_asset_metadata` tables, `/api/re/*` routes and a sixth
+Reverse Engineering workspace group physical evidence inside one canonical
+design session. Assets keep original bytes, provenance, units, transform and
+hierarchy; meshes stay non-parametric; STEP stays fail-closed; conflicting
+measurements are shown without selecting a value. The later phases add
+deterministic features, capped and human-reviewed vision proposals,
+process-local cancellable jobs, bounded alignment/plans with explicit approval,
+revision-fenced apply and exact rollback, declared mechanism graphs, validation,
+final commit and rollback. Canonical mutation still requires explicit reviewed
+authorization. See `docs/REVERSE_ENGINEERING.md` for the full acceptance record,
+API contracts, library evaluation, tests, benchmark and accuracy limits.
+
 **Frontend redesign delivered (working tree, uncommitted):** `web/index.html`,
 `web/style.css`, `web/app.js` and `web/viewer3d.js` were rebuilt around four
 workspaces — Design Studio, Engineering Studio, Optimisation Lab and My Designs
@@ -41,11 +72,11 @@ and the `window.WatchCAD` / `window.WatchCAD3D` contracts are preserved, so the
 fake-DOM smoke harness and the real Firefox suite still pass. Business logic
 stays in the backend; the frontend only calls existing endpoints.
 
-- **Starters:** three validated parametric starters (`watchcad/starters.py`,
-  `POST /api/starters`, `/api/reset {starter}`): *Aurelian 42* integrated luxury
-  sports (default, seeded on first launch), *Meridian Geometric* and *Abyss 42*
-  professional diver. The default design looks like a finished timepiece, not a
-  placeholder.
+- **Starters and benchmarks:** five source-grounded parametric starters
+  (`watchcad/starters.py`, `POST /api/designs`, `/api/reset {starter}`) with
+  *Opera Vantara Green Camo* as the default; three original advanced benchmarks
+  (W16 automaton, celestial orrery, Bugatti Chiron tourbillon) are listed
+  separately in My Designs and the intelligence catalogue.
 - **Design Studio:** viewport-dominant layout with a contextual inspector,
   orbit/zoom/pan, orthographic/perspective toggle, six named views, wireframe,
   screenshot, select/isolate/hide and explode; the AI assistant is a separate
@@ -64,8 +95,9 @@ stays in the backend; the frontend only calls existing endpoints.
   apply/rollback.
 - **My Designs:** real persisted designs and live sessions with spec-derived SVG
   thumbnails, version/validation metadata and create/duplicate/rename/delete/
-  open/export; the server's factory `default` session is hidden unless it is the
-  one currently open.
+  open/export; a separate Advanced benchmarks gallery creates the W16, orrery
+  and Chiron studies; the server's factory `default` session is hidden unless it
+  is the one currently open.
 
 The redesign is frontend-only plus the additive starter/library endpoints; it
 does not rewrite the solver, geometry or agent pipeline.
@@ -81,6 +113,7 @@ does not rewrite the solver, geometry or agent pipeline.
 | 4 | Optimisation Lab: selectable scatter axes, frontier/dominated/infeasible split, candidate inspection, baseline diff, constraints, 3D preview, explicit confirm-apply, new-version apply and undo/rollback (`api.py`, `web/app.js`, `web/index.html`, `web/viewer3d.js`) |
 | 2 (reconstruction) | Read-only reference-to-model silhouette comparison, review-only measurement proposals, bounded deterministic refinement and explicit revision-fenced commit (`reconstruction.py`, backend-only `/api/reconstruction/*`, `analysis_reports`) |
 | 3 (engineering) | Assembly metadata, sampled AABB/triangle interference with nested-part detection, swept-volume sampling, sourced-only calibre envelopes and a fail-closed STEP probe (`interference.py`, `kernel.py`, `calibre_geometry.py`, backend-only `/api/engineering/*`) |
+| 1–5 (reverse workbench) | Session-bound evidence project, byte-preserving asset ingestion with provenance, non-parametric mesh roles, fail-closed STEP, measurement disagreement review and retirement, deterministic features, capped vision proposals with report-level review, cancellable jobs, bounded alignment/plans with approval, revision-fenced apply and exact rollback, declared mechanism graphs, validation, final commit and rollback (`reverse_engineering.py`, `vision.py`, `reverse_jobs.py`, `reverse_geometry.py`, `mechanics.py`, `re_validation.py`, `/api/re/*`, sixth workspace) |
 
 **Method:** read the schema, solver, mesh/parts, verifier, optimiser, exporters,
 store, agent tools/planner/chat/knowledge/research, HTTP API, and the web client
@@ -102,37 +135,38 @@ behaviour. Nothing was inferred from the product brief alone.
 
 | Requested area | Status | Short verdict |
 | --- | --- | --- |
-| Image-to-design | ◐ | Images can be uploaded/discussed; Phase 1 adds typed evidence/calibration and Phase 2 adds read-only silhouette comparison plus review-only proposals - uncertain image measurements never enter the spec silently |
+| Image-to-design | ◐ | Typed evidence/calibration, deterministic features, capped vision proposals and bounded review-only reconstruction plans are delivered; no automatic LLM image→spec patch, exact identification or pixel-derived dimension is claimed |
+| Physical-watch reverse engineering | ◐ | Nine-stage workbench groups assets, calibrations, measurements, features, bounded geometry, declared mechanics, validation and reviewed commits in one canonical session; no photogrammetry, automatic solid reconstruction from meshes, complete kinematic proof or real multi-view benchmark yet |
 | AI design critic | ✅ | Deterministic five-axis rubric with scores, evidence, findings and safe fixes (`critic.py`, `/api/critic`, Critic tab); no LLM-generated numbers |
 | Design variations with explanations | ✅ | Existing variant pipeline, deterministic rationales, preview-before-apply |
 | Conversational component editing | ✅ | Viewer selection resolves to a component scope; mutating tools and the planner refuse out-of-scope fields (`components.py`, focus threading) |
 | Component isolation / visibility / selection | ✅ | Group visibility, isolate presets, per-part picking, hover and selection HUD |
-| Section-plane inspection | ✗ | Only 2D section drawings, no live clipping plane |
+| Section-plane inspection | ✅ | Live clipping-plane assembly view in the Three.js viewer, plus 2D section drawings |
 | Distance / angle / clearance measurement | ✗ | No on-model measurement tools |
 | Exploded views / highlighting | ✅ | Explode 0–250 %, per-part tint, gear and layer presets |
-| Parametric geometry detail | ◐ | Case/bezel/lug/crown/crystal/caseback and dial/hand furniture are spec-driven mesh approximations; no B-rep booleans or true threads |
+| Parametric geometry detail | ◐ | Case/bezel/lug/crown/crystal/caseback and dial/hand furniture are spec-driven mesh approximations; optional analytic B-rep exists for the scene and typed features, but 24 default parts fall back to bounding boxes and threads/drafts are absent |
 | PBR rendering and quality presets | ✅ | UV/PBR GLB, IBL/shadows, low/medium/high tiers, texture reuse and lazy on-demand render; no dynamic LOD |
-| Geometry/scene validation | ✅ | Missing/disconnected parts, positions, collisions, invalid dimensions, references and generation failures; not a manufacturing release |
+| Geometry/scene validation | ✅ | Missing/disconnected parts, positions, collisions, invalid dimensions, references, generation failures and B-rep outputs; not a manufacturing release |
 | Version history / snapshots / undo / redo | ✅ | Checkpoints, labelled versions, candidate apply as a new version, undo/rollback; no full side-by-side visual comparison UI |
-| Render/engineering consistency | ◐ | One scene feeds glTF, the Three.js viewer and the canvas fallback; GLB UV/PBR and scene-verification tests exist, but no pixel-equivalence test |
+| Render/engineering consistency | ◐ | One scene feeds glTF, the Three.js viewer and the canvas fallback; B-rep feature solids are triangulated from the same analytic geometry used for STEP; no pixel-equivalence test |
 | Knowledge base: movements/calibres | ✅ | Four manufacturer-published calibres with per-field provenance; deliberately small source-gated set (`movements.py`, Movement tab) |
 | Knowledge base: materials/processes/components | ◐ | Central PBR/density library plus 20 curated entries; process data and real material certificates remain thin |
 | RAG / source-grounded retrieval | ◐ | Curated lookup plus optional live search with URL/timestamp; no chunked corpus or embeddings |
 | Multi-objective optimisation | ✅ | Five deterministic objectives, hard constraints, reproducible seed/signature and real solver+mesh+verifier per candidate |
 | Pareto frontier | ✅ | Pareto dominance, NSGA-II non-dominated sorting, crowding distance, selectable scatter axes and frontier/dominated split |
-| Tolerance stack / DFM / interference | ◐ | Worst-case stack, DFM, tooth outlines plus Phase 3 sampled AABB/triangle interference and swept-volume reports (containment-aware, provenance-labelled); no solid-kernel boolean, certified clearance or supplier constraints |
+| Tolerance stack / DFM / interference | ◐ | Worst-case stack, DFM, tooth outlines plus sampled AABB/triangle interference and swept-volume reports (containment-aware, provenance-labelled); no assembly-wide solid-kernel interference or certified clearance |
 | Structural constraints | ✗ | No FEA, stress, deflection or fatigue model |
 | Movement compatibility | ✅ | Structured PASS/WARNING/FAIL/UNKNOWN checks for diameter, height, mounting, stem/crown, dial, hands, date and caseback; UNKNOWN never silently passes |
-| True STEP export | ✗ | `kernel.probe_step()` validates a real export/re-import before claiming STEP; current environment is `unavailable` and `build.py` still emits mesh formats only |
-| Solid booleans / fillets / chamfers / threads | ◐ | Deterministic mesh chamfers, lens edges and knurls are generated; no B-rep booleans, drafts or real screw threads |
-| True involute gears | ✗ | Exact ratios, presentation-grade cycloidal profiles |
+| True STEP export | ✅ | Optional CadQuery/OCP path emits AP214/AP242 B-rep assemblies and per-part solids, then re-imports and validates them; faceted STEP remains the labelled fallback when the kernel is absent |
+| Solid booleans / fillets / chamfers / threads | ◐ | B-rep feature documents support union/difference/intersection, fillet, chamfer, shell and holes; drafts and true screw threads remain absent |
+| True involute gears | ✗ | Exact ratios and centre distances, presentation-grade cycloidal profiles with meshing phase clearance |
 | BOM / manufacturing docs | ✅ | BOM, process notes, test plan, drawings, manifest hashes |
-| Versioned spec / migration | ✅ | `SCHEMA_VERSION = 3` with a pure additive migration chain and history entry |
+| Versioned spec / migration | ✅ | `SCHEMA_VERSION = 4` with a pure additive migration chain and history entry |
 | Background jobs | ◐ | Threaded HTTP server, agent cancel/timeout and token-guarded UI runs; optimisation is still synchronous in-request with no durable job record |
 | Provider usage / cost | ◐ | Token usage is reported when the provider returns it; no price table, aggregation or persistence |
 | Mesh LOD / simplification | ◐ | Low/medium/high geometry presets, capped texture sizes with reuse and per-quality scene cache; no distance-based decimation |
 | Session / project isolation | ✅ | Per-session studio, conversation-scoped design sessions, session-scoped BYOK keys |
-| Cross-layer regression tests | ◐ | 232 Python tests plus UI smoke and real-browser suites covering spec→scene→GLB→API→UI and the redesigned workspaces; Phase 2/3 add report-only reconstruction and interference coverage; no solid-CAD equivalence assertion |
+| Cross-layer regression tests | ◐ | Python tests plus the smoke suite and real-browser sections 1–25 covering spec→scene→GLB→API→UI, all workspaces, B-rep round trips, the benchmark gallery and the full reverse-engineering workflow including apply/rollback and final commit; no solid-CAD or pixel-equivalence assertion |
 
 ---
 
@@ -170,15 +204,17 @@ behaviour. Nothing was inferred from the product brief alone.
 
 ### 1.2 What is missing
 
-- **No image → structured specification workflow.** There is no extraction
-  schema, no calibrated proportion estimate, no confidence/provenance fields,
-  and no "accept these extracted fields" review step. Vision output is prose in
-  the conversation, not spec patches.
-- **No sketch/photo decomposition.** Case shape, bezel, lugs, dial layout,
-  indices, hands, colours and finish are not turned into candidate field values
-  with uncertainty.
-- **No image-derived design lineage.** Uploaded references are not stored as
-  design sources with retrieval dates and confidence.
+- **No automatic image → structured specification workflow.** The RE workbench
+  now has an extraction schema, calibrated estimates, confidence/provenance
+  fields and a review step, but vision output remains advisory: nothing becomes
+  a spec patch without an explicit bounded, approved commit.
+- **No automatic sketch/photo decomposition.** Case shape, bezel, lugs, dial
+  layout, indices, hands, colours and finish are not classified from shape;
+  declared measurements become bounded candidate field values with uncertainty.
+- **Delivered (was missing): image-derived design lineage.** Uploaded references
+  are stored as session-scoped design evidence with source, units, transform,
+  hierarchy and component scope; calibration and measurement records are shared
+  with the Engineering workbench.
 - **No per-component overrides.** Selection scopes *which global fields may be
   edited*, but a dial-specific colour that differs from the global dial colour
   is not modelled.
@@ -191,11 +227,12 @@ behaviour. Nothing was inferred from the product brief alone.
 
 ### 1.3 Genuinely new / delivered here
 
-- A deterministic **image-brief extractor** *(not implemented here)*: vision
-  model returns a bounded JSON observation (no invented dimensions), the server
-  validates it against the field registry, converts only defensible observations
-  into patches, attaches confidence and `source: image`, and asks the user to
-  confirm essentials.
+- A deterministic **image-brief extractor** *(partly delivered as review-only
+  evidence)*: the server validates raster features and vision proposals against
+  explicit schemas, attaches confidence/caps/source references, rejects exact
+  claims and asks the user to review them. Conversion to spec values happens
+  only in bounded, checksum-fenced plans with explicit approval; an unconstrained
+  vision-model-to-patch path is still not implemented.
 - A **structured critic** *(delivered)* with named axes and deterministic
   evidence collectors, returning scores, issues, fixes and provenance. The LLM
   may explain the report; it must not invent the numbers.
@@ -210,9 +247,14 @@ behaviour. Nothing was inferred from the product brief alone.
 ### 2.1 What already exists
 
 - Three.js viewer with IBL, shadows, orbit/pan/zoom-to-cursor, fit and named
-  views (`three`, `dial`, `crown`, `gears`, `layers`).
+  views (`three`, `dial`, `crown`, `gears`, `layers`) plus assembly views
+  (`front`, `rear`, `left`, `right`, `top`, `bottom`, `section`, `exploded`).
 - Group visibility toggles, isolate presets (`Movement`, `Complications`), dimmed
-  excluded groups, per-part hover/selection tint, and a selection HUD.
+  excluded groups, **per-part** hide/show and isolation, hover/selection tint,
+  and a selection HUD.
+- **Live section clipping plane.** The section assembly view applies a real
+  `THREE.Plane` to every part material, with axis/target control from the
+  server's assembly manifest.
 - Exploded assembly from 0–250 %, layer clustering and rigid-band offsets.
 - Component highlighting on hover and selection; picking ignores hidden parts.
 - Server-side history: checkpoints, labelled versions, undo/redo, version
@@ -228,38 +270,37 @@ behaviour. Nothing was inferred from the product brief alone.
 - **Delivered — candidate preview.** Session-scoped, short-lived preview tokens
   let `/api/model.glb` and `/api/scene` render a candidate without mutating the
   live studio.
+- **Delivered — B-rep scene.** Optional analytic solids from the same scene feed
+  both the viewer triangles and genuine STEP, without changing the live scene
+  contract.
 
 ### 2.2 What is missing
 
-- **Live section plane.** No clipping plane, no cap geometry, no axis/offset
-  control, and no way to inspect the movement internals in 3D. The existing
-  "section" is a 2D drawing view.
 - **Measurement tools.** No pick-pick distance, angle, radius, wall-thickness or
   clearance measurement; no snapping to vertices/edges/faces; no measurement
   list or unit readout.
 - **Side-by-side visual comparison.** History is textual/spec-level. There is no
   split viewport, ghost overlay, difference highlighting or before/after camera
   sync.
-- **Per-part visibility.** Visibility is group-level; the API accepts a hidden
-  group set. A single part cannot be hidden independently.
 - **Reliable undo/redo across UI and agent.** Undo/redo exists in the server
   session, but there is no unified client-side gesture history for camera,
   visibility, explode, selection and spec edits.
 - **Automated render/geometry consistency test is still partial.** New tests
   assert quality-independent dimensions/verification, part presence, layer order,
-  GLB UVs and PBR extras; no pixel-level or solid-CAD equivalence test exists.
-- **No live section plane, measurement tools, side-by-side history comparison or
-  per-part visibility.** These remain the largest 3D-workspace gaps.
+  GLB UVs and PBR extras, and B-rep→STEP round trips; no pixel-level or
+  solid-CAD equivalence test exists.
+- **The software fallback lacks live clipping.** The WebGL viewer has the section
+  plane; the canvas fallback is depth-sorted triangles without a clip pass.
 
-### 2.3 Genuinely new (not implemented here)
+### 2.3 Genuinely new / delivered here
 
-- Section plane (X/Y/Z, offset, flip) implemented in Three.js with an optional
-  cap plane, plus a software-renderer fallback (clip triangles by plane).
-- Measurement mode: point snapping, distance/angle/clearance, screen-space
-  labels, and a measurement list that can be cleared.
-- Snapshot comparison: two versions in one viewport (side-by-side or overlay),
-  driven by stored spec versions.
-- Per-part visibility and isolation layered on top of existing group state.
+- *Delivered:* live X/Y/Z clipping through the section assembly view, driven by
+  the manifest and applied to the real Three.js materials.
+- *Delivered:* per-part visibility and isolation layered on top of group state.
+- *Delivered:* front/rear/side/top/bottom/section/exploded assembly views with
+  camera/manifest support.
+- *Not delivered:* measurement mode, cap geometry, side-by-side snapshot
+  comparison and the software-renderer clip pass.
 
 ---
 
@@ -354,9 +395,10 @@ behaviour. Nothing was inferred from the product brief alone.
 - **Assembly-wide interference.** Phase 3 adds a bounded, sampled AABB/triangle
   interference report and a rigid-Z swept-volume report for hands, including
   nested-part containment detection. It is explicitly a `calculated_sample`
-  diagnostic: sampling can miss a local contact and there is no solid-kernel
-  boolean, tolerance stack or certified clearance. Calibre-specific geometry is
-  report-only and sourced-gated, not a generated solid.
+  diagnostic: sampling can miss a local contact, it does not perform an
+  assembly-wide solid-kernel intersection, and it is not a certified clearance.
+  Calibre-specific geometry is report-only and sourced-gated, not a generated
+  solid.
 - **Supplier/process constraints.** Cost tables are global constants; no supplier
   capability, minimum order, tolerance capability, lead time or process routing.
 - **Tolerance stack sophistication.** Worst-case arithmetic only; no RSS/statistical
@@ -395,25 +437,28 @@ behaviour. Nothing was inferred from the product brief alone.
   BOM, process notes, test plan, manifest hashes and build cache.
 - Exact gear ratios and bounded meshing outlines; gear geometry feeds the scene
   and interference checks.
-- Package reports STEP explicitly as unavailable, with the reason and the
-  optional-OCC path documented.
+- Optional genuine B-rep through `watchcad/brep.py` and CadQuery/OCP: analytic
+  scene solids, typed feature documents, booleans and modifiers, AP214/AP242
+  export, OpenCascade re-import validation and `step_status.json` with the real
+  backend/schema/method/volume facts.
+- The faceted STEP writer remains explicitly labelled and is used only when the
+  B-rep backend is missing or a build fails validation.
 - Result provenance separates calculated, estimated, simulated and
   needs-test; the optimiser reports `simulated: false` and
   `physically_verified: false`.
 
 ### 5.2 What is missing
 
-- **Solid kernel.** No OpenCASCADE (or equivalent) integration, no B-rep,
-  no true STEP/IGES. The "optional OCC backend" is a documented intention, not
-  code in this repository.
-- **Booleans.** No union/subtract/intersect. Date windows, subdials and
-  moonphase apertures are surface features, not cuts.
-- **True fillets, drafts and screw threads.** Deterministic mesh chamfers,
-  lens edges and knurls are now generated, but they are mesh approximations;
-  there is no edge-blending kernel or helical thread form.
+- **Full feature-history recovery.** The scene B-rep is analytic rather than a
+  recovered manufacturer feature tree: 24 of the 276 Vantara parts fall back to
+  axis-aligned bounding boxes. There is no reverse-engineered sketch/constraint
+  history from a mesh or photo.
+- **Assembly mating and manufacturing features.** Booleans, fillets, chamfers,
+  shells and holes exist in feature documents, but there are no assembly
+  constraints, drafts, true screw threads, sheet-metal rules or CAM toolpaths.
 - **True involute gears.** Ratios are exact, but profiles are presentation-grade
-  cycloidal approximations; no conjugate action, backlash, contact ratio or
-  stress.
+  cycloidal approximations with meshing phase clearance; no conjugate-action,
+  contact-ratio, stress or wear study.
 - **Manufacturing documentation depth.** No operation sheets with setup,
   fixtures, tooling, inspection gauges, tolerance capability or CAM toolpaths.
 - **Validation evidence.** No material certificates, no first-article
@@ -421,14 +466,16 @@ behaviour. Nothing was inferred from the product brief alone.
 
 ### 5.3 Genuinely new / delivered here
 
-- A kernel adapter interface with a dependency-free mesh backend and an optional
-  OCC backend *(not implemented here)*. STEP export only when a real kernel is
-  installed; otherwise the existing honest "unavailable" status remains.
-- Mesh chamfer/lens/arc/knurl improvements *(delivered)* where they can be done
-  deterministically without a B-rep, labelled as mesh approximations.
-- A gear module that can switch between the existing presentation profile and a
-  true involute profile, with a test that verifies conjugate contact at the pitch
-  point and documents remaining limits *(not implemented here)*.
+- *Delivered:* the CadQuery/OCP adapter, analytic scene reconstruction, typed
+  feature graph, B-rep primitive/sweep/spring/boolean/modifier builders,
+  AP214/AP242 STEP export, per-part STEP solids, kernel round-trip validation
+  and honest `step_status.json` reporting.
+- *Delivered:* the Chiron benchmark's four editable suspension springs and four
+  seats as canonical feature documents, streamed to both the viewport and STEP.
+- *Delivered:* mesh chamfer/lens/arc/knurl improvements, still labelled as mesh
+  approximations where they are not B-rep features.
+- *Not delivered:* true involute gear profiles and assembly-wide solid
+  interference; the mesh sampling approach remains the interference method.
 
 ---
 
@@ -436,7 +483,7 @@ behaviour. Nothing was inferred from the product brief alone.
 
 ### 6.1 What already exists
 
-- `meta.version` increments on writes; exports carry `SCHEMA_VERSION = 3`.
+- `meta.version` increments on writes; exports carry `SCHEMA_VERSION = 4`.
   `migrate_spec_dict()` is a pure additive migration that fills new fields from
   current defaults and records a history entry without guessing existing values.
 - SQLite store: conversations, messages, tool events, summaries, latest design
@@ -447,9 +494,10 @@ behaviour. Nothing was inferred from the product brief alone.
 - Agent run control: cooperative cancellation, wall-clock budget, bounded
   repair iterations, streaming timeline events.
 - Token usage is captured from provider responses and surfaced in run results.
-- Spec, solver, geometry, movements, exports, API, optimisation and agent paths
-  have **232 Python tests**; the UI has a headless smoke suite and a real-browser
-  integration suite.
+- Spec, solver, geometry, B-rep, movements, exports, API, optimisation, agent and
+  all five reverse-engineering phases are covered by the Python suite; the UI
+  has a headless smoke suite and a real-browser integration suite with sections
+  19–22 for the RE workflow and section 17b for the benchmark gallery.
 - **Delivered — quality tiers.** Low/medium/high geometry presets, per-quality
   scene cache, capped/reused procedural textures and on-demand rendering. These
   are performance hints, not engineering-accuracy settings.
@@ -503,11 +551,11 @@ behaviour. Nothing was inferred from the product brief alone.
 | 4 | Source-gated calibre database | 20 thin entries, no calibre records | Delivered (four calibres) | Curated data + provenance schema |
 | 5 | Local RAG over curated/imported documents | Keyword lookup only | Not implemented | Knowledge base |
 | 6 | Pareto frontier + multi-objective search | Single scalar ranking only | Delivered (finite probe field) | Optimiser |
-| 7 | Assembly-wide interference + tolerance study | Tooth outlines only; worst-case only | Partial (scene envelope/layer checks) | Mesh kernel |
-| 8 | Section plane + measurement tools | No 3D clipping or measurement | Not implemented | Viewer |
+| 7 | Assembly-wide interference + tolerance study | Tooth outlines only; worst-case only | Partial (sampled AABB/triangle interference, swept volumes, worst-case stack; no solid assembly boolean) | Mesh/B-rep kernel |
+| 8 | Section plane + measurement tools | No 3D clipping or measurement | Partial (live clipping plane delivered; no on-model measurement) | Viewer |
 | 9 | Version comparison view + decision log | Text/spec history only | Partial (candidate diff/undo) | Store + viewer |
 | 10 | Spec migration + background jobs + usage ledger | No migration chain, durable jobs or cost model | Migration delivered; jobs/ledger not | Store/API |
-| 11 | Real STEP / solid kernel | Not present; explicitly unavailable | Not implemented | Optional OCC install |
+| 11 | Real STEP / solid kernel | Not present; explicitly unavailable | Delivered (optional CadQuery/OCP, AP214/AP242, validated round trip) | Optional OCC install |
 | 12 | True involute gears | Presentation profiles only | Not implemented | Gear module + tests |
 | 13 | Mesh quality tiers / LOD | Fixed tessellation | Delivered (quality tiers); no dynamic LOD | Viewer/mesh |
 
@@ -535,8 +583,8 @@ behaviour. Nothing was inferred from the product brief alone.
 6. Tests: scoped edit acceptance/rejection, every axis with known specs,
    determinism, and no mutation from critique.
 
-**Explicit non-goals:** no aesthetic "AI taste" claims, no image extraction yet,
-no changes to geometry or export.
+**Explicit non-goals:** no aesthetic "AI taste" claims, no automatic image-to-spec
+patch, no unconstrained geometry or export mutation from vision evidence.
 
 **Status — implemented (uncommitted, awaiting user testing).**
 
@@ -572,8 +620,11 @@ no changes to geometry or export.
 
 ### Increment B — Image-to-design workflow (priority 2)
 
-**Status — not implemented here.** Images are still conversational/vision context,
-not validated spec patches. Keep the plan below as the remaining scope.
+**Status — partly implemented by the RE workbench.** Images are evidence with
+deterministic features, capped reviewable proposals and bounded reconstruction
+plans, but no vision model output becomes a spec patch automatically. Items 1–3
+below are delivered in an explicit, review-only form; items 4–5 remain the
+remaining scope for a scripted vision-model integration.
 
 1. Define an `ImageObservation` JSON contract: palette, case shape family, bezel,
    lug style, dial layout, index style, hand style, finish, complications
@@ -632,14 +683,19 @@ optimisation lab, but 3-D sectioning and measurement tools are not.
 
 ### Increment F — CAD kernel and manufacturing (priority 6)
 
-**Status — partial.** Deterministic mesh chamfer/lens/arc/knurl improvements are
-delivered. The optional solid kernel, STEP/IGES and involute gears are not.
+**Status — largely delivered; manufacturing depth remains partial.** The
+optional CadQuery/OCP kernel, analytic B-rep scene, typed feature graph,
+booleans/modifiers and validated AP214/AP242 STEP are implemented. True
+involute gears, drafts, threads, assembly mating and CAM remain absent.
 
-1. Kernel adapter interface; keep the mesh backend as the default.
-2. Optional OCC backend for STEP/IGES and booleans, only when installed.
-3. Deterministic mesh fillet/chamfer approximations where safe; document limits.
-4. True involute gear profile option with conjugate-contact tests.
+1. ~~Kernel adapter interface; keep the mesh backend as the default.~~ **Done.**
+2. ~~Optional OCC backend for STEP/IGES and booleans, only when installed.~~
+   **Done for STEP and booleans; IGES is not emitted.**
+3. ~~Deterministic mesh fillet/chamfer approximations where safe; document
+   limits.~~ **Both mesh approximations and real B-rep modifiers are present.**
+4. True involute gear profile option with conjugate-contact tests. **Still open.**
 5. BOM/manufacturing docs gain operation, inspection and validation sections.
+   **Still open.**
 
 ### Increment G — Reliability (cross-cutting)
 
@@ -657,36 +713,39 @@ contract are not.
 
 ## 9. Limitations that will remain after this work
 
-- No claim of production readiness. Mesh geometry, scene validation and quality
-  tiers do not constitute a validated solid design; bench properties remain
-  `needs_test`.
-- Visual approximation, parametric geometry and validated solid geometry are
-  distinct. Chamfers/lenses/knurls are deterministic mesh approximations, not
-  B-rep features; there is no STEP/IGES kernel, booleans, draft or true thread.
+- No claim of production readiness. Mesh geometry, scene validation, analytic
+  B-rep and quality tiers do not constitute a validated manufactured design;
+  bench properties remain `needs_test`.
+- Visual approximation, mesh geometry, analytic B-rep and recovered
+  manufacturer CAD are distinct. The default scene B-rep is analytic, not a
+  recovered feature history, and 24 Vantara parts fall back to bounding boxes.
+  Drafts, true screw threads, assembly mating and CAM remain absent.
 - The optimisation field is finite and deterministic. Pareto ranking and the
   recommendation are correct for the probed candidates only; no global
   optimality, continuous search or physical validation is claimed.
 - Movement coverage is four source-backed calibres with per-field provenance.
   Missing calibre data stays UNKNOWN, and compatibility results are geometric
   checks with stated assumptions, not a manufacturing release.
-- No assembly-wide mesh interference, dynamic distance-based LOD, durable
+- No assembly-wide solid interference, dynamic distance-based LOD, durable
   background job queue/cancellation, FEA/Monte-Carlo/general tolerance study,
-  supplier capability data or local RAG corpus is present.
+  supplier capability data or local RAG corpus is present. Interference remains
+  sampled mesh AABB/triangle analysis.
 - A vision model's observations are advisory. Without calibration, photographs
-  cannot yield trustworthy dimensions; image-to-spec extraction is not
-  implemented.
+  cannot yield trustworthy dimensions; automatic image-to-solid extraction is
+  not implemented.
 - Material densities/finishes are presentation/estimate data, not certificates;
   structural/FEA, fatigue, escapement dynamics, lubrication, CAM toolpaths and
   material certification remain out of scope unless separately validated.
 - The server is a local, unauthenticated studio; session isolation is not
   multi-user security. BYOK keys stay in process memory and never enter logs.
-- The redesigned frontend is presentation and workflow only. It adds no solid
-  modelling, section planes, on-model distance measurement or measurement
-  overlay; those remain absent per the scorecard.
-- The three starters are parametric approximations. The backend case generator
-  is round-case only, so the geometric and integrated starters approximate an
-  octagonal case and integrated end-links instead of producing true faceted
-  solids or a single-piece bracelet.
+- The redesigned frontend is presentation and workflow. It now has a real live
+  section clipping plane and assembly views, but still no on-model distance or
+  angle measurement overlay.
+- The five source-grounded starters and three advanced benchmarks are
+  parametric approximations, not manufacturing models. The default Opera
+  Vantara and the independent W16, orrery and Chiron automata are original
+  schematic studies; the Chiron's round faceted case approximates a 55 × 44 mm
+  rectangular watch and the automata are not manufacturer CAD.
 - Reference comparison stays advisory unless the reference is an orthographic,
   calibrated image; raster comparison needs an optional image decoder and is a
   diagnostic, not an engineering measurement.
@@ -706,7 +765,9 @@ contract are not.
    additional calibres or datasheets should be prioritised?
 3. **Vision behaviour:** should image extraction require a configured vision
    provider, or also offer a deterministic "palette/proportion only" fallback?
-4. **OCC:** is installing OpenCASCADE acceptable as an optional extra, or must
-   the project stay strictly zero-dependency?
+4. ~~**OCC:** is installing OpenCASCADE acceptable as an optional extra, or must
+   the project stay strictly zero-dependency?~~ **Decided: optional extra.** The
+   core and tests stay standard-library; `watchcad[brep]` installs CadQuery/OCP
+   and enables genuine STEP. The package falls back honestly when it is absent.
 5. **Background jobs:** is an in-process job runner sufficient, or do you want a
    separate worker process?

@@ -30,8 +30,11 @@ from .measurements import (
 )
 
 CALIBRATION_SCHEMA_VERSION = 1
+# Asset ingestion accepts a wider set of MIME types than image analysis: raw
+# meshes, models and documents are stored as evidence without being decoded.
+# The specific format is validated by the ingestion route, not here.
 DATA_URL_RE = re.compile(
-    r"^data:(image/[A-Za-z0-9.+-]+|application/pdf);base64,([A-Za-z0-9+/=]+)$",
+    r"^data:([A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$",
     re.I,
 )
 

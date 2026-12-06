@@ -34,6 +34,24 @@ const BACKGROUNDS = {
   blueprint: { color: 0x0d2137, css: "", note: "blueprint" },
 };
 
+/* Canonical assembly views.  The server's assembly manifest can override any
+   of these fields through setAssemblyView(); the presets keep the toolbar and
+   headless smoke harness usable before /api/intelligence/assembly is loaded. */
+const ASSEMBLY_VIEWS = {
+  front: { id: "front", visible_groups: null, hidden_groups: [], clip: null,
+    offsets_mm: {}, camera: { direction: [0, 0, 1], target: [0, 0, 0] } },
+  rear: { id: "rear", visible_groups: null, hidden_groups: [], clip: null,
+    offsets_mm: {}, camera: { direction: [0, 0, -1], target: [0, 0, 0] } },
+  section: { id: "section", visible_groups: null, hidden_groups: [],
+    clip: { axis: "y", at_mm: 0 }, offsets_mm: {},
+    camera: { direction: [1, 0, 0], target: [0, 0, 0] } },
+  exploded: { id: "exploded", visible_groups: null, hidden_groups: [], clip: null,
+    offsets_mm: { Case: [0, 0, -6], Movement: [0, 0, 0],
+      Complications: [0, 0, 3], Dial: [0, 0, 7], Hands: [0, 0, 9],
+      Crystal: [0, 0, 12], Strap: [0, 14, 0] },
+    camera: { direction: [0.7, 0.7, -0.5], target: [0, 0, 0] } },
+};
+
 function envIntensity(role) {
   const scale = Number(QUALITY[S.quality]?.env ?? 1);
   const base = role === "dial" ? 0.7 : role === "crystal" ? 1.25 : 1.05;
@@ -67,6 +85,8 @@ const S = {
   isolateParts: null,
   highlightParts: new Set(),
   selected: null,
+  assemblyView: null,
+  motion: { enabled: false, time: 0, last: 0, parts: [], count: 0 },
   view: "three",
   frame: 0,
   token: 0,
@@ -237,12 +257,17 @@ function init() {
     load: () => load(),
     reload: () => load(),
     setView: (name) => placeCamera(name, true),
+    setAssemblyView: (view) => setAssemblyView(view),
+    assemblyViewState: () => assemblyViewState(),
     setExplode: (value) => setExplode(value),
     setVisibility: (state) => setVisibility(state),
     setProjection: (mode) => setProjection(mode),
     getProjection: () => S.projection,
     setWireframe: (on) => setWireframe(on),
     getWireframe: () => S.wireframe,
+    setMotion: (value) => setMotion(value),
+    getMotion: () => motionState(),
+    resetMotion: () => setMotion(false),
     screenshot: (filename) => screenshot(filename),
     visibilityState: () => visibilityState(),
     selectPart: (name) => selectByName(name),
@@ -342,6 +367,8 @@ function bindEvents() {
     }
   });
   track(window, "watchcad:view", (event) => placeCamera(event.detail?.name, true));
+  track(window, "watchcad:assembly-view", (event) =>
+    setAssemblyView(event.detail?.view || event.detail));
   track(window, "watchcad:explode", (event) => setExplode(Number(event.detail?.value) || 0));
   track(window, "watchcad:zoom", (event) => zoom(Number(event.detail?.factor) || 1));
   track(window, "watchcad:visibility", (event) => setVisibility(event.detail || {}));
@@ -451,24 +478,95 @@ function screenshot(filename) {
 }
 
 /* Rendering is on demand: a frame is requested only while the camera is
-   moving or a scene mutation marked the viewport dirty.  When both settle no
-   animation frame is scheduled, so an idle tab costs nothing. */
+   moving, a scene mutation marked the viewport dirty, or inferred motion is
+   explicitly enabled.  When all settle no animation frame is scheduled, so an
+   idle tab costs nothing. */
 function scheduleFrame() {
   if (S.disposed || S.frame || !S.renderer) return;
   S.frame = requestAnimationFrame(renderFrame);
 }
 
-function renderFrame() {
+function renderFrame(timestamp) {
   S.frame = 0;
   if (S.disposed || !S.renderer) return;
   S.stats.frames += 1;
+  if (S.motion.enabled) {
+    const now = Number.isFinite(timestamp) ? timestamp : 0;
+    const last = S.motion.last || now;
+    S.motion.last = last;
+    S.motion.time += Math.min(0.1, Math.max(0, (now - last) / 1000));
+    applyMotion(S.motion.time);
+    S.dirty = true;
+  }
   const moved = Boolean(S.controls.update());
   if (moved || S.dirty) {
     S.dirty = false;
     S.renderer.render(S.scene, S.camera);
     S.stats.renders += 1;
   }
-  if (moved || S.dirty) scheduleFrame();
+  if (moved || S.dirty || S.motion.enabled) scheduleFrame();
+}
+
+function applyMotion(elapsed) {
+  if (!S.motion.parts.length) return;
+  const time = Number.isFinite(elapsed) ? elapsed : 0;
+  const quaternion = new THREE.Quaternion();
+  for (const part of S.motion.parts) {
+    const motion = part.userData.motion;
+    if (!motion) continue;
+    if (motion.kind === "translate") {
+      // Slider translation: `amplitudeDeg` carries millimetres for this kind
+      // (the glTF extras schema is shared with rotate/oscillate).  Subtracting
+      // the initial sine keeps the static pose continuous when motion starts.
+      const phase = THREE.MathUtils.degToRad(motion.phaseDeg);
+      const wave = Math.sin(2 * Math.PI * motion.frequencyHz * time + phase)
+        - Math.sin(phase);
+      part.position.copy(motion.basePosition)
+        .addScaledVector(motion.axis, motion.amplitudeDeg * wave);
+      part.quaternion.copy(motion.baseQuaternion);
+      continue;
+    }
+    let radians;
+    if (motion.kind === "oscillate") {
+      radians = THREE.MathUtils.degToRad(motion.amplitudeDeg)
+        * Math.sin(2 * Math.PI * motion.frequencyHz * time
+          + THREE.MathUtils.degToRad(motion.phaseDeg));
+    } else {
+      radians = THREE.MathUtils.degToRad(motion.rateDegS * time + motion.phaseDeg);
+    }
+    quaternion.setFromAxisAngle(motion.axis, radians);
+    part.quaternion.copy(motion.baseQuaternion).multiply(quaternion);
+  }
+}
+
+function resetMotionParts() {
+  for (const part of S.motion.parts) {
+    const motion = part.userData.motion;
+    part.quaternion.copy(motion?.baseQuaternion || new THREE.Quaternion());
+    if (motion?.basePosition) part.position.copy(motion.basePosition);
+  }
+}
+
+function motionState() {
+  return {
+    enabled: Boolean(S.motion.enabled),
+    count: S.motion.count,
+    time: Math.round(S.motion.time * 1000) / 1000,
+    status: "inferred",
+    note: "presentation kinematics; not factory timing",
+  };
+}
+
+function setMotion(value) {
+  const enabled = Boolean(value);
+  if (S.motion.enabled === enabled) return motionState();
+  S.motion.enabled = enabled;
+  S.motion.last = 0;
+  if (!enabled) { S.motion.time = 0; resetMotionParts(); }
+  requestRender(true);
+  if (enabled) scheduleFrame();
+  emit("watchcad:motion", motionState());
+  return motionState();
 }
 
 function renderNow() {
@@ -845,10 +943,39 @@ function boxData(box) {
   };
 }
 
+function parseMotion(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const axisRaw = Array.isArray(raw.axis) ? raw.axis : [0, 0, 1];
+  const axis = new THREE.Vector3(
+    Number(axisRaw[0]) || 0, Number(axisRaw[1]) || 0, Number(axisRaw[2]) || 0);
+  if (axis.lengthSq() < 1e-9) axis.set(0, 0, 1);
+  axis.normalize();
+  const centerRaw = Array.isArray(raw.center_mm) ? raw.center_mm : [0, 0, 0];
+  const center = new THREE.Vector3(
+    Number(centerRaw[0]) || 0, Number(centerRaw[1]) || 0, Number(centerRaw[2]) || 0);
+  const number = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
+  const kind = raw.kind === "oscillate" ? "oscillate"
+    : raw.kind === "translate" ? "translate" : "rotate";
+  return {
+    kind,
+    axis,
+    center,
+    rateDegS: number(raw.rate_deg_s),
+    phaseDeg: number(raw.phase_deg),
+    amplitudeDeg: number(raw.amplitude_deg),
+    frequencyHz: number(raw.frequency_hz),
+    status: String(raw.status || "inferred"),
+    note: String(raw.note || ""),
+    baseQuaternion: new THREE.Quaternion(),
+    basePosition: new THREE.Vector3(),
+  };
+}
+
 function prepareModel(gltf) {
   const root = gltf.scene || gltf.scenes?.[0];
   if (!root) throw new Error("glTF contained no scene");
   const parts = [];
+  const motionParts = [];
   const box = new THREE.Box3();
   root.updateMatrixWorld(true);
   try {
@@ -867,10 +994,21 @@ function prepareModel(gltf) {
       child.userData.role = role;
       child.userData.baseZ = 0;
       child.geometry?.computeBoundingBox?.();
+      // Fingerprint and bounds stay in the original glTF frame even when the
+      // vertices are re-centred on a motion pivot below.
       child.userData.geometryBounds = boxData(child.geometry?.boundingBox);
       child.userData.fingerprint = geometryFingerprint(child.geometry);
-      parts.push(child);
       box.expandByObject(child);
+      const motion = parseMotion(child.userData?.motion);
+      if (motion && child.geometry?.translate) {
+        motion.baseQuaternion.copy(child.quaternion);
+        child.geometry.translate(-motion.center.x, -motion.center.y, -motion.center.z);
+        child.userData.motion = motion;
+        child.userData.motionCenter = motion.center.clone();
+        motionParts.push(child);
+      }
+      child.quaternion.identity();
+      parts.push(child);
     });
     if (!parts.length || box.isEmpty()) throw new Error("glTF contained no meshes");
     const center = box.getCenter(new THREE.Vector3());
@@ -878,11 +1016,13 @@ function prepareModel(gltf) {
     root.position.set(-center.x, -center.y, -center.z);
     root.updateMatrixWorld(true);
     for (const part of parts) {
+      const pivot = part.userData.motionCenter;
       const partBox = new THREE.Box3().setFromObject(part);
-      part.userData.explodeCenter = partBox.getCenter(new THREE.Vector3())
-        .sub(root.position);
+      part.userData.explodeCenter = pivot
+        ? pivot.clone()
+        : partBox.getCenter(new THREE.Vector3()).sub(root.position);
     }
-    return { root, parts, bounds: box.clone(), radius };
+    return { root, parts, motionParts, bounds: box.clone(), radius };
   } catch (error) {
     disposeObject(root);
     throw error;
@@ -898,6 +1038,10 @@ function install(model) {
   }
   S.root = model.root;
   S.parts = model.parts;
+  S.motion.parts = model.motionParts || [];
+  S.motion.count = S.motion.parts.length;
+  S.motion.time = 0;
+  S.motion.last = 0;
   S.bounds = model.bounds;
   S.radius = model.radius;
   S.center.set(0, 0, 0);
@@ -906,6 +1050,9 @@ function install(model) {
   aimKeyLight();
   applyVisibility();
   applyExplode();
+  applyClipping();
+  if (S.motion.enabled) applyMotion(S.motion.time);
+  else resetMotionParts();
   if (preserveCamera) requestRender(true);
   else placeCamera(S.view, true);
 }
@@ -940,6 +1087,8 @@ function modelSnapshot() {
     },
     bounds: boxData(S.bounds),
     visibility: visibilityState(),
+    assemblyView: assemblyViewState(),
+    motion: motionState(),
     parts: S.parts.map((part) => ({
       name: part.name,
       role: part.userData.role || "part",
@@ -1221,9 +1370,15 @@ function setVisibility(state = {}) {
 }
 
 function applyVisibility() {
+  const view = S.assemblyView;
+  const viewVisible = view?.visibleGroups instanceof Set ? view.visibleGroups : null;
+  const viewHidden = view?.hiddenGroups instanceof Set ? view.hiddenGroups : null;
   for (const part of S.parts) {
     const group = groupOf(part);
-    const groupVisible = !S.hidden.has(group) && (!S.isolate || S.isolate.has(group));
+    const manifestVisible = (!viewVisible || viewVisible.has(group))
+      && (!viewHidden || !viewHidden.has(group));
+    const groupVisible = manifestVisible && !S.hidden.has(group)
+      && (!S.isolate || S.isolate.has(group));
     const partVisible = !S.hiddenParts.has(part.name)
       && (!S.isolateParts || S.isolateParts.has(part.name));
     part.visible = groupVisible && partVisible;
@@ -1231,6 +1386,101 @@ function applyVisibility() {
       || (S.isolateParts && !S.isolateParts.has(part.name)));
   }
   applyEmissive();
+  requestRender(true);
+}
+
+function setAssemblyView(value) {
+  const id = typeof value === "string" ? value : String(value?.id || "custom");
+  const base = ASSEMBLY_VIEWS[id] || ASSEMBLY_VIEWS.front;
+  const manifest = typeof value === "object" && value ? value : { id };
+  const clipRaw = Object.prototype.hasOwnProperty.call(manifest, "clip")
+    ? manifest.clip : base.clip;
+  const clip = clipRaw && ["x", "y", "z"].includes(String(clipRaw.axis))
+    && Number.isFinite(Number(clipRaw.at_mm))
+    ? { axis: String(clipRaw.axis), at_mm: Number(clipRaw.at_mm) } : null;
+  const offsetsRaw = manifest.offsets_mm || base.offsets_mm || {};
+  const offsets = {};
+  for (const [group, vector] of Object.entries(offsetsRaw)) {
+    if (Array.isArray(vector) && vector.length === 3
+        && vector.every((item) => Number.isFinite(Number(item)))) {
+      offsets[group] = vector.map(Number);
+    }
+  }
+  S.assemblyView = {
+    id,
+    visibleGroups: Array.isArray(manifest.visible_groups)
+      ? new Set(manifest.visible_groups) : null,
+    hiddenGroups: Array.isArray(manifest.hidden_groups)
+      ? new Set(manifest.hidden_groups) : null,
+    clip,
+    offsets,
+    camera: manifest.camera || base.camera || null,
+  };
+  applyVisibility();
+  applyExplode();
+  applyClipping();
+  if (S.assemblyView.camera) placeCameraFromManifest(S.assemblyView.camera);
+  return assemblyViewState();
+}
+
+function assemblyViewState() {
+  const view = S.assemblyView;
+  return {
+    id: view?.id || "three",
+    visibleGroups: view?.visibleGroups ? [...view.visibleGroups] : null,
+    hiddenGroups: view?.hiddenGroups ? [...view.hiddenGroups] : [],
+    clip: view?.clip ? { ...view.clip } : null,
+    offsets_mm: view ? { ...view.offsets } : {},
+    applied: Boolean(view),
+  };
+}
+
+function placeCameraFromManifest(camera) {
+  if (!S.camera || !S.controls) return;
+  const direction = new THREE.Vector3(
+    Number(camera?.direction?.[0]) || 0,
+    Number(camera?.direction?.[1]) || 0,
+    Number(camera?.direction?.[2]) || -1,
+  );
+  if (direction.lengthSq() < 1e-9) direction.set(0, 0, 1);
+  direction.normalize();
+  const target = S.center.clone();
+  if (Array.isArray(camera?.target) && camera.target.length === 3) {
+    target.add(new THREE.Vector3(Number(camera.target[0]) || 0,
+      Number(camera.target[1]) || 0, Number(camera.target[2]) || 0));
+  }
+  const distance = fitDistance() * 1.02;
+  S.controls.target.copy(target);
+  S.camera.position.copy(target).add(direction.multiplyScalar(distance));
+  S.camera.lookAt(target);
+  if (S.camera.isOrthographicCamera) {
+    S.orthoHalfHeight = Math.tan((S.fov * Math.PI / 180) / 2) * distance;
+    applyOrthoFrustum();
+    S.camera.updateProjectionMatrix();
+  }
+  S.view = S.assemblyView?.id || S.view;
+  S.controls.update();
+  requestRender(true);
+}
+
+function applyClipping() {
+  const clip = S.assemblyView?.clip;
+  const planes = [];
+  if (clip) {
+    const normal = new THREE.Vector3();
+    normal[clip.axis] = 1;
+    planes.push(new THREE.Plane(normal, -clip.at_mm));
+  }
+  if (S.renderer) S.renderer.localClippingEnabled = Boolean(planes.length);
+  for (const part of S.parts) {
+    const materials = Array.isArray(part.material) ? part.material : [part.material];
+    for (const material of materials) {
+      if (!material) continue;
+      material.clippingPlanes = planes.length ? planes : null;
+      material.clipShadows = Boolean(planes.length);
+      material.needsUpdate = true;
+    }
+  }
   requestRender(true);
 }
 
@@ -1358,9 +1608,22 @@ function setExplode(value) {
 }
 
 function applyExplode() {
+  const offsets = S.assemblyView?.offsets || {};
   for (const part of S.parts) {
+    const group = groupOf(part);
+    const offset = offsets[group] || [0, 0, 0];
     const center = part.userData.explodeCenter?.z ?? 0;
-    part.position.z = center * S.explode * 0.9;
+    const pivot = part.userData.motionCenter;
+    part.position.set(
+      (Number(offset[0]) || 0) + (pivot?.x || 0),
+      (Number(offset[1]) || 0) + (pivot?.y || 0),
+      (Number(offset[2]) || 0) + center * S.explode * 0.9 + (pivot?.z || 0),
+    );
+    // Translation motion is applied relative to this static base pose so
+    // stopping motion restores the exploded/assembled transform exactly.
+    if (part.userData.motion?.basePosition) {
+      part.userData.motion.basePosition.copy(part.position);
+    }
   }
   requestRender(true);
 }
@@ -1470,6 +1733,9 @@ function disposeAll() {
   invalidateLoads();
   if (S.frame && window.cancelAnimationFrame) window.cancelAnimationFrame(S.frame);
   S.frame = 0;
+  S.motion.enabled = false;
+  S.motion.parts = [];
+  S.motion.count = 0;
   if (S.root) {
     S.scene?.remove(S.root);
     disposeObject(S.root);

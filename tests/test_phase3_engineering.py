@@ -196,12 +196,16 @@ class KernelCapabilityTests(unittest.TestCase):
         self.assertIn(report["status"], ("available", "unavailable"))
         self.assertEqual(report["available"], report["status"] == "available")
         self.assertEqual(report["available"], bool(report["roundtrip"]["validated"]))
-        self.assertEqual(report["build_integration"], False)
-        if not report["available"]:
+        integrated = bool(
+            report.get("brep", {}).get("validated_watchcad_part"))
+        self.assertEqual(report["build_integration"], integrated)
+        self.assertEqual(report["external_build_integration"], integrated)
+        if not report["available"] and not integrated:
             self.assertNotIn("STEP", report["formats"])
             self.assertIsNotNone(report["consequence"])
         else:
-            self.assertIn("STEP", report["formats"])
+            self.assertTrue(
+                any(fmt.startswith("STEP") for fmt in report["formats"]))
 
     def test_roundtrip_never_claims_a_watchcad_part_was_exported(self):
         report = kernel.cadquery_roundtrip()
@@ -278,7 +282,9 @@ class Phase3ApiTests(unittest.TestCase):
         status, probe = self.get("/api/engineering/kernel")
         self.assertEqual(status, 200)
         self.assertIn("status", probe)
-        self.assertFalse(probe["build_integration"])
+        self.assertEqual(
+            probe["build_integration"],
+            bool(probe.get("brep", {}).get("validated_watchcad_part")))
 
     def test_interference_swept_and_calibre_are_report_only(self):
         _, state = self.get("/api/state")

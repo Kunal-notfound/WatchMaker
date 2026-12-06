@@ -147,6 +147,19 @@ class RefinementTests(unittest.TestCase):
         self.assertEqual(result["candidate_spec"]["data"]["case"]["diameter_mm"], 39.0)
         self.assertTrue(result["requires_human_review"])
 
+    def test_refinement_ops_are_commit_compatible(self):
+        result = reconstruction.refine(self.spec, self.measurements,
+                                       max_iterations=3)
+        candidate, applied, skipped = reconstruction.candidate_from_proposal(
+            self.spec, result)
+        self.assertEqual(len(result["ops"]), 1)
+        self.assertEqual(result["ops"][0]["value"], 39.0)
+        self.assertEqual(result["ops"][0]["to"], 39.0)
+        self.assertEqual(skipped, [])
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(candidate.get("case.diameter_mm"), 39.0)
+        self.assertEqual(self.spec.get("case.diameter_mm"), 40.0)
+
     def test_budget_is_clamped_and_no_eligible_measurements_is_a_no_op(self):
         result = reconstruction.refine(
             self.spec, [measurements.unknown("case.thickness_mm")],

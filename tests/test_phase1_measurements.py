@@ -19,7 +19,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from watchcad import api, calibration, measurements, references
+from watchcad import api, calibration, measurements, reconstruction, references
 from watchcad.store import ConversationStore
 
 
@@ -391,6 +391,71 @@ class Phase1ApiTests(unittest.TestCase):
         status, payload = self.get("/api/state")
         self.assertEqual(payload["revision"], baseline_revision)
         self.assertEqual(payload["checksum"], baseline_checksum)
+
+    def test_reference_views_expose_advisory_aliases(self):
+        status, payload = self.get("/api/references")
+        self.assertEqual(status, 200)
+        for view in ("front", "rear", "left", "right", "top", "bottom"):
+            self.assertIn(view, payload["views"])
+        for alias in ("side", "movement", "custom"):
+            self.assertIn(alias, payload["views"])
+            self.assertGreater(payload["views"].index(alias),
+                               payload["views"].index("other"))
+        # Aliases are evidence labels, not orthographic reconstruction axes.
+        self.assertNotIn("side", reconstruction.VIEW_PROJECTIONS)
+
+    def test_reference_asset_can_be_replaced_without_losing_evidence(self):
+        status, payload = self.post("/api/references", {
+            "title": "Replaceable front", "view": "front",
+            "projection": "orthographic", "kind": "image",
+            "asset": pgm_data_url(2, 2, [0, 255, 255, 0]),
+            "filename": "front-a.pgm",
+        })
+        self.assertEqual(status, 200)
+        reference = payload["reference"]
+        _, detail = self.post("/api/calibrations/scale", {
+            "reference_id": reference["id"], "known_length_mm": 42.0,
+            "pixel_length": 420.0,
+        })
+        self.assertTrue(detail["calibration"]["linear_scale_valid"])
+        _, detail = self.post("/api/measurements/manual", {
+            "target": "case.diameter_mm", "value": 42.0,
+            "status": "measured", "reference_id": reference["id"],
+        })
+        measurement_id = detail["measurement"]["id"]
+
+        status, raw = self.get(f"/api/references/asset?id={reference['id']}", raw=True)
+        self.assertEqual(status, 200)
+        self.assertTrue(raw.endswith(bytes([0, 255, 255, 0])))
+
+        status, payload = self.post("/api/references/update", {
+            "id": reference["id"],
+            "asset": pgm_data_url(2, 2, [255, 0, 0, 255]),
+            "filename": "front-b.pgm",
+        })
+        self.assertEqual(status, 200)
+        updated = payload["reference"]
+        self.assertEqual(updated["id"], reference["id"])
+        self.assertNotEqual(updated["asset_id"], reference["asset_id"])
+        self.assertEqual(updated["title"], "Replaceable front")
+        self.assertEqual(updated["view"], "front")
+
+        _, raw = self.get(f"/api/references/asset?id={reference['id']}", raw=True)
+        self.assertTrue(raw.endswith(bytes([255, 0, 0, 255])))
+        _, detail = self.get(f"/api/references/detail?id={reference['id']}")
+        self.assertEqual(len(detail["calibrations"]), 1)
+        self.assertEqual(len(detail["measurements"]), 1)
+        self.assertEqual(detail["measurements"][0]["id"], measurement_id)
+        self.assertEqual(detail["measurement_ids"], [measurement_id])
+
+        # A replaced asset is still isolated to the session that owns it.
+        other = urllib.request.Request(
+            self.base + f"/api/references/asset?id={reference['id']}",
+            headers={"X-WatchCAD-Session": "another_session"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(other)
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
 
     def test_invalid_reference_and_stale_spec_revision_are_rejected(self):
         self.expect_error("/api/references", {

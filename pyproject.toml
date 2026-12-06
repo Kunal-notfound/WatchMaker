@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "watchcad"
 version = "0.1.0"
-description = "Parametric, local-first watch CAD from a text brief, with no third-party dependencies"
+description = "Parametric, local-first watch CAD from a text brief: standard-library core, optional CadQuery/OCP B-rep"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -27,7 +27,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
-# Intentionally empty: the core and the tests are standard library only.
+# The core and the tests are standard library only.  The optional `brep` extra
+# installs CadQuery/OpenCascade for genuine analytic B-rep and editable STEP.
+brep = ["cadquery>=2.8,<3"]
 
 [project.scripts]
 watchcad = "watchcad.cli:main"

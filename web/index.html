@@ -31,14 +31,23 @@
         <button data-workspace="mydesigns" title="My Designs (4)" aria-label="My Designs">
           <span class="nav-icon" aria-hidden="true">▤</span><span class="nav-text">My Designs</span>
         </button>
+        <button data-workspace="settings" title="Settings (5)" aria-label="Settings">
+          <span class="nav-icon" aria-hidden="true">⚙</span><span class="nav-text">Settings</span>
+        </button>
+        <button data-workspace="reverse" title="Reverse Engineering (6)" aria-label="Reverse Engineering">
+          <span class="nav-icon" aria-hidden="true">⌕</span><span class="nav-text">Reverse</span>
+        </button>
       </nav>
 
       <div class="nav-foot">
         <button id="btnProviders" class="nav-utility" title="Bring your own AI provider key">
           <span class="nav-icon" aria-hidden="true">✦</span><span class="nav-text">AI provider</span>
         </button>
-        <button id="btnSettings" class="nav-utility" title="Model and research settings">
+        <button id="btnSettings" class="nav-utility" title="Open model and research settings">
           <span class="nav-icon" aria-hidden="true">⚙</span><span class="nav-text">Settings</span>
+        </button>
+        <button id="btnNavToggle" class="nav-utility nav-collapse" title="Collapse navigation (labels hidden)" aria-label="Collapse navigation" aria-expanded="true" aria-controls="navRail">
+          <span class="nav-icon" aria-hidden="true">⇤</span><span class="nav-text">Collapse</span>
         </button>
       </div>
     </aside>
@@ -111,6 +120,17 @@
           <button class="btn small primary" id="btnNewDesign" title="Create a design from a starter">New design</button>
           <span class="context-status">Every design is a real parametric specification.</span>
         </div>
+
+        <div class="context-actions" data-context="reverse">
+          <button class="btn small primary" id="btnReverseNewProject" type="button" title="Create a reverse-engineering project for this design session">New project</button>
+          <button class="btn small ghost" id="btnReverseRefresh" type="button" title="Reload evidence from the backend">Refresh evidence</button>
+          <button class="btn small ghost" id="btnReverseAddAsset" type="button" title="Ingest a photograph, drawing, scan or mesh as evidence">Add asset</button>
+          <button class="btn small ghost" id="btnReverseMediaIngest" type="button" title="Ingest one image, video or PDF and derive bounded evidence">Media</button>
+          <button class="btn small ghost" id="btnReverseExport" type="button" title="Download the evidence snapshot as JSON">Export evidence</button>
+          <input id="reverseAssetUpload" type="file" accept="image/*,application/pdf,.stl,.obj,.glb,.gltf,.ply,.xyz,.step,.stp" hidden>
+          <input id="reverseMediaUpload" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,video/mp4,video/quicktime,video/webm,video/x-matroska,video/mpeg,application/pdf" hidden>
+          <span class="context-status" id="reverseToolStatus">Evidence only · no canonical mutation</span>
+        </div>
       </div>
 
       <main class="layout" id="layout">
@@ -139,6 +159,41 @@
               <div id="componentTreeStatus" class="tree-status">Select a component to focus the assistant and highlight its parts.</div>
             </section>
 
+            <section class="panel reverse-panel" id="reversePanel">
+              <div class="section-head">
+                <div>
+                  <span class="eyebrow">Reverse engineering</span>
+                  <h2>Project</h2>
+                </div>
+              </div>
+              <div id="reverseWorkflow" class="reverse-workflow" aria-live="polite"></div>
+              <div id="reverseProjectForm" class="reverse-form">
+                <label>Project title <input id="reverseProjectTitle" maxlength="120" placeholder="Physical watch under study"></label>
+                <label>Scope
+                  <select id="reverseProjectScope">
+                    <option value="combined">Exterior + movement</option>
+                    <option value="exterior">Exterior only</option>
+                    <option value="movement">Movement only</option>
+                  </select>
+                </label>
+                <label>Physical subject <input id="reversePhysicalSubject" maxlength="240" placeholder="Describe the watch without claiming an exact ID"></label>
+                <label>Goal <textarea id="reverseProjectGoal" rows="2" maxlength="400" placeholder="What should be reconstructed?"></textarea></label>
+                <label>Stage <select id="reverseProjectStage" aria-label="Workflow stage"></select></label>
+                <button class="btn small primary" id="btnReverseSaveProject" type="button">Save project</button>
+                <span id="reverseProjectStatus" class="reverse-status" aria-live="polite"></span>
+              </div>
+              <div class="reverse-form reverse-asset-form">
+                <span class="eyebrow">Asset provenance</span>
+                <label>Source <input id="reverseAssetSource" maxlength="240" placeholder="Photograph, scan, drawing or supplier"></label>
+                <label>Units <input id="reverseAssetUnits" maxlength="40" placeholder="unknown"></label>
+                <label>Coordinate system <input id="reverseAssetCoordinateSystem" maxlength="80" placeholder="unknown"></label>
+                <label>Components
+                  <select id="reverseAssetComponents" multiple size="4" aria-label="Known components in the asset"></select>
+                </label>
+                <p class="reverse-hint">Meshes stay imported evidence. Units and transforms remain unknown until you supply them.</p>
+              </div>
+            </section>
+
             <section class="panel design-panel" id="designPanel">
               <div class="design-head">
                 <div>
@@ -151,11 +206,26 @@
               <div class="design-grid">
                 <label>Case material <select id="designCaseMaterial" data-design-path="case.material"></select></label>
                 <label>Case finish <select id="designCaseFinish" data-design-path="case.finish"></select></label>
+                <label>Case profile <select id="designCaseProfile" data-design-path="case.profile"></select></label>
+                <label>Facets
+                  <input id="designFacetCount" type="number" data-design-path="case.facet_count"
+                    data-design-kind="int" min="6" max="16" step="1" value="8">
+                </label>
                 <label>Dial finish <select id="designDialFinish" data-design-path="dial.finish"></select></label>
                 <label>Crystal <select id="designCrystal" data-design-path="case.crystal"></select></label>
                 <label>Hands <select id="designHands" data-design-path="hands.material"></select></label>
                 <label>Indices <select id="designIndices" data-design-path="dial.index_style"></select></label>
+                <label>Bracelet <select id="designStrapMaterial" data-design-path="strap.material"></select></label>
+                <label>Strap width (mm)
+                  <input id="designStrapWidth" type="number" data-design-path="strap.width_mm"
+                    data-design-kind="num" min="10" max="26" step="0.5" value="20">
+                </label>
+                <label>Strap taper (mm)
+                  <input id="designStrapTaper" type="number" data-design-path="strap.taper_mm"
+                    data-design-kind="num" min="0" max="8" step="0.5" value="2">
+                </label>
               </div>
+              <p class="design-note">A faceted profile lowers the real mesh segment count; it is not a boolean-cut polygon solid. Steel bracelets gain separate end-link meshes, not a one-piece integrated case.</p>
               <div class="design-color">
                 <span>Dial colour</span>
                 <div id="designSwatches" class="swatches"></div>
@@ -175,6 +245,32 @@
                 <button id="btnVariations" class="btn small primary">Generate alternatives</button>
               </div>
               <div id="designVariations" class="design-variations"></div>
+              <section class="intel-section" aria-label="Watch research and mechanism synthesis">
+                <div class="design-section-head">
+                  <span>Research &amp; mechanism</span>
+                </div>
+                <div class="intel-row">
+                  <input id="intelQuery" type="search" maxlength="160"
+                    placeholder="Watch name, brand or reference"
+                    aria-label="Watch name, brand or reference">
+                  <button id="btnIntelResearch" class="btn small" type="button">Research</button>
+                </div>
+                <div class="intel-row">
+                  <button id="btnIntelSynthesise" class="btn small" type="button">Synthesise mechanism</button>
+                  <button id="btnIntelReports" class="btn small ghost" type="button">Reports</button>
+                </div>
+                <div id="intelStatus" class="intel-status" aria-live="polite">No research run yet.</div>
+                <div id="intelFindings" class="intel-findings" aria-live="polite"></div>
+                <div id="intelApply" class="intel-apply" hidden>
+                  <label class="intel-check"><input id="intelApproved" type="checkbox"> reviewed and approved</label>
+                  <input id="intelNote" type="text" maxlength="240" placeholder="Reason for applying">
+                  <div class="design-actions">
+                    <button id="btnIntelApply" class="btn small primary" type="button">Apply documented fields</button>
+                    <button id="btnIntelRollback" class="btn small" type="button" hidden>Roll back</button>
+                  </div>
+                </div>
+                <p class="design-note">Research keeps URLs, quotes, timestamps and conflicts visible. Hidden mechanisms stay unconfirmed until reviewed; applying documented fields requires an explicit approval note and is always reversible.</p>
+              </section>
             </section>
 
             <section class="panel optimise-panel" id="optimisePanel">
@@ -232,11 +328,14 @@
               <button class="vt" data-view="right" title="Right view">R</button>
               <button class="vt" data-view="top" title="Top view">T</button>
               <button class="vt" data-view="bottom" title="Bottom view">B</button>
+              <button class="vt wide" data-view="section" title="Section view">Sec</button>
+              <button class="vt wide" data-view="exploded" title="Exploded assembly view">Exp</button>
               <button class="vt wide" data-view="reset" title="Fit the visible parts">Fit</button>
             </div>
             <div class="vt-group" role="group" aria-label="Display">
               <button class="vt" id="btnProjection" data-projection="perspective" title="Switch projection" aria-pressed="false">Persp</button>
               <button class="vt" id="btnWireframe" data-wireframe="off" title="Toggle wireframe" aria-pressed="false">Wire</button>
+              <button class="vt wide" id="btnMotion" data-motion="off" title="Toggle inferred mechanism motion" aria-pressed="false">Motion</button>
               <button class="vt" id="btnFullscreen" data-fullscreen="off" title="Toggle fullscreen">Full</button>
               <button class="vt" id="btnScreenshot" data-screenshot title="Save a PNG render">PNG</button>
             </div>
@@ -317,6 +416,186 @@
               </div>
             </section>
 
+            <div id="reverseInspector" class="workspace-panel reverse-inspector">
+              <section class="panel">
+                <div class="panel-head">
+                  <div>
+                    <span class="eyebrow">Evidence</span>
+                    <h2>Evidence & uncertainty</h2>
+                  </div>
+                </div>
+                <div id="reverseEvidenceSummary" class="reverse-evidence"></div>
+              </section>
+              <section class="panel">
+                <div class="panel-head">
+                  <div>
+                    <span class="eyebrow">Review</span>
+                    <h2>Measurement disagreements</h2>
+                  </div>
+                </div>
+                <div id="reverseDisagreements" class="reverse-disagreements"></div>
+              </section>
+              <section class="panel">
+                <div class="panel-head">
+                  <div>
+                    <span class="eyebrow">Canonical</span>
+                    <h2>Shared binding</h2>
+                  </div>
+                </div>
+                <div id="reverseCanonical" class="reverse-canonical"></div>
+              </section>
+              <details class="panel reverse-phase" id="reverseFeaturesPanel" open>
+                <summary>
+                  <span class="eyebrow">Phase 2 · proposals</span>
+                  <b>Features, vision & jobs</b>
+                </summary>
+                <div class="reverse-phase-body">
+                  <div class="reverse-inline-form">
+                    <label>Reference raster
+                      <select id="reverseFeatureReference" aria-label="Reference for feature extraction"></select>
+                    </label>
+                    <button class="btn small ghost" id="btnReverseFeatures" type="button">Extract features</button>
+                    <label>Vision adapter
+                      <select id="reverseVisionAdapter" aria-label="Replaceable vision adapter"></select>
+                    </label>
+                    <button class="btn small" id="btnReverseVisionPropose" type="button">Propose annotations</button>
+                  </div>
+                  <div id="reverseFeatureSummary" class="reverse-report" aria-live="polite"></div>
+                  <div id="reverseProposals" class="reverse-report"></div>
+                  <details class="reverse-subpanel">
+                    <summary>Background jobs (progress & cancel)</summary>
+                    <div class="reverse-inline-form">
+                      <button class="btn small ghost" id="btnReverseFeatureJob" type="button">Start feature job</button>
+                      <button class="btn small ghost" id="btnReverseVisionJob" type="button">Start vision job</button>
+                      <button class="btn small ghost" id="btnReverseJobRefresh" type="button">Refresh jobs</button>
+                    </div>
+                    <div id="reverseJobs" class="reverse-report" aria-live="polite"></div>
+                  </details>
+                </div>
+              </details>
+              <details class="panel reverse-phase" id="reverseGeometryPanel">
+                <summary>
+                  <span class="eyebrow">Phase 3 · bounded proposals</span>
+                  <b>Geometry reconstruction</b>
+                </summary>
+                <div class="reverse-phase-body">
+                  <div class="reverse-inline-form">
+                    <label>Alignment views (JSON)
+                      <textarea id="reverseAlignmentViews" rows="4" spellcheck="false">[
+  {"id":"front","projection":"orthographic","anchors":[{"id":"top","point_px":[0,0]},{"id":"side","point_px":[10,0]}]},
+  {"id":"rear","projection":"orthographic","anchors":[{"id":"top","point_px":[0,0]},{"id":"side","point_px":[12,0]}]}
+]</textarea>
+                    </label>
+                    <button class="btn small ghost" id="btnReverseAlignment" type="button">Align views</button>
+                    <label>Comparison reference
+                      <select id="reverseCompareReference" aria-label="Reference for silhouette comparison"></select>
+                    </label>
+                    <label>Component
+                      <select id="reverseGeometryComponent" aria-label="Component scope for the plan"></select>
+                    </label>
+                    <button class="btn small ghost" id="btnReverseCompare" type="button">Compare silhouettes</button>
+                    <label>Strategy
+                      <select id="reversePlanStrategy">
+                        <option value="parametric">Parametric (bounded ops)</option>
+                        <option value="mesh">Mesh (non-parametric)</option>
+                        <option value="hybrid">Hybrid</option>
+                      </select>
+                    </label>
+                    <label>Alignment
+                      <select id="reversePlanAlignment" aria-label="Alignment for the plan"></select>
+                    </label>
+                    <label>Measurements
+                      <select id="reversePlanMeasurements" multiple size="4" aria-label="Measurements used by the plan"></select>
+                    </label>
+                    <button class="btn small" id="btnReversePlan" type="button">Build bounded plan</button>
+                    <button class="btn small ghost" id="btnReverseRefine" type="button">Bounded refinement</button>
+                  </div>
+                  <div id="reverseGeometryReports" class="reverse-report" aria-live="polite"></div>
+                  <div class="reverse-inline-form">
+                    <label>Plan
+                      <select id="reversePlanSelect" aria-label="Reconstruction plan"></select>
+                    </label>
+                    <label>Reviewer <input id="reversePlanReviewer" maxlength="120" value="bench operator"></label>
+                    <label>Review note <input id="reversePlanNote" maxlength="400" placeholder="Why these bounded changes are defensible"></label>
+                    <button class="btn small ghost" id="btnReversePlanApprove" type="button">Approve plan</button>
+                    <button class="btn small primary" id="btnReversePlanApply" type="button">Apply approved plan</button>
+                  </div>
+                  <div id="reversePlanDiff" class="reverse-report"></div>
+                </div>
+              </details>
+              <details class="panel reverse-phase" id="reverseMechanicsPanel">
+                <summary>
+                  <span class="eyebrow">Phase 4 · mechanical model</span>
+                  <b>Components & constraints</b>
+                </summary>
+                <div class="reverse-phase-body">
+                  <div class="reverse-inline-form">
+                    <label>Components (JSON array)
+                      <textarea id="reverseMechanismComponents" rows="5" spellcheck="false">[]</textarea>
+                    </label>
+                    <label>Constraints (JSON array)
+                      <textarea id="reverseMechanismRelations" rows="4" spellcheck="false">[]</textarea>
+                    </label>
+                    <button class="btn small" id="btnReverseMechanismBuild" type="button">Build mechanism graph</button>
+                  </div>
+                  <div id="reverseMechanisms" class="reverse-report" aria-live="polite"></div>
+                  <div class="reverse-inline-form">
+                    <label>Graph <select id="reverseMechanismGraph" aria-label="Mechanism graph to review"></select></label>
+                    <label>Record kind
+                      <select id="reverseMechanismTargetType">
+                        <option value="component">Component</option>
+                        <option value="relation">Constraint</option>
+                      </select>
+                    </label>
+                    <label>Record <select id="reverseMechanismTarget" aria-label="Record to review"></select></label>
+                    <label>Decision
+                      <select id="reverseMechanismDecision">
+                        <option value="accept">Accept</option>
+                        <option value="correct">Correct</option>
+                        <option value="reject">Reject</option>
+                      </select>
+                    </label>
+                    <label>Reviewer <input id="reverseMechanismReviewer" maxlength="120" value="bench operator"></label>
+                    <label class="reverse-check"><input id="reverseMechanismObserved" type="checkbox"> observed constraint (clear hypothesis)</label>
+                    <label>Review note <input id="reverseMechanismNote" maxlength="400" placeholder="What was checked, and how"></label>
+                    <button class="btn small" id="btnReverseMechanismReview" type="button">Save review</button>
+                  </div>
+                </div>
+              </details>
+              <details class="panel reverse-phase" id="reverseValidationPanel">
+                <summary>
+                  <span class="eyebrow">Phase 5 · evidence gate</span>
+                  <b>Validation & canonical commit</b>
+                </summary>
+                <div class="reverse-phase-body">
+                  <button class="btn small" id="btnReverseValidationRun" type="button">Run validation</button>
+                  <div id="reverseValidationStages" class="reverse-report" aria-live="polite"></div>
+                  <div class="reverse-inline-form">
+                    <label>Validation <select id="reverseValidationSelect" aria-label="Validation report"></select></label>
+                    <label>Reviewer <input id="reverseValidationReviewer" maxlength="120" value="bench operator"></label>
+                    <label>Authorization note <input id="reverseAuthorizationNote" maxlength="600" placeholder="Why the evidence was reviewed"></label>
+                    <label class="reverse-check"><input id="reverseValidationReviewed" type="checkbox"> reviewed</label>
+                    <label class="reverse-check"><input id="reverseValidationApproved" type="checkbox"> approved</label>
+                    <button class="btn small" id="btnReverseValidationReview" type="button">Authorize final commit</button>
+                  </div>
+                  <div class="reverse-inline-form">
+                    <label>Authorization <select id="reverseAuthorizationSelect" aria-label="Final commit authorization"></select></label>
+                    <label>Plan <select id="reverseFinalPlanSelect" aria-label="Reviewed plan for the final commit"></select></label>
+                    <label>Commit note <input id="reverseFinalNote" maxlength="600" placeholder="Final reviewed reverse-engineering commit"></label>
+                    <label class="reverse-check"><input id="reverseFinalReviewed" type="checkbox"> reviewed</label>
+                    <label class="reverse-check"><input id="reverseFinalApproved" type="checkbox"> approved</label>
+                    <button class="btn small primary" id="btnReverseFinalCommit" type="button">Commit canonical design</button>
+                  </div>
+                  <div class="reverse-inline-form">
+                    <label>Commit to revert <select id="reverseCommitSelect" aria-label="Commit to roll back"></select></label>
+                    <label>Rollback note <input id="reverseRollbackNote" maxlength="400" placeholder="Why this commit is being reverted"></label>
+                    <label class="reverse-check"><input id="reverseRollbackApproved" type="checkbox"> approved</label>
+                    <button class="btn small ghost" id="btnReverseRollback" type="button">Roll back commit</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
             <div id="engineeringPanel" class="workspace-panel engineering-panel">
               <section class="panel">
                 <div class="panel-head">
@@ -347,19 +626,37 @@
               </section>
 
               <nav class="tabs" aria-label="Engineering detail">
-                <button data-tab="spec" class="active">Spec</button>
-                <button data-tab="checks">Checks <span id="checkCount"></span></button>
+                <button data-tab="spec" class="active">Dimensions</button>
+                <button data-tab="materials">Materials</button>
+                <button data-tab="assembly">Assembly</button>
+                <button data-tab="clearance">Clearance</button>
+                <button data-tab="checks">Validation <span id="checkCount"></span></button>
                 <button data-tab="references" title="Reference evidence, calibration and model comparison">Refs <span id="referenceCount"></span></button>
-                <button data-tab="critic">Critic</button>
-                <button data-tool="movement-dialog">Movement</button>
-                <button data-tab="package">Package</button>
+                <label class="tab-more" title="Additional engineering views">More
+                  <select id="engineeringMore" aria-label="Additional engineering views">
+                    <option value="">…</option>
+                    <option value="critic">Critic</option>
+                    <option value="movement">Movement catalogue</option>
+                    <option value="package">Package</option>
+                  </select>
+                </label>
               </nav>
 
               <div id="tab-spec" class="tab-panel active"><div id="specForm"></div></div>
+              <div id="tab-materials" class="tab-panel"><div id="materialsBody"></div></div>
+              <div id="tab-assembly" class="tab-panel"><div id="assemblyBody"></div></div>
+              <div id="tab-clearance" class="tab-panel"><div id="clearanceBody"></div></div>
               <div id="tab-checks" class="tab-panel">
                 <div id="checkSummary" class="check-summary"></div>
                 <div id="checkFilters" class="filters"></div>
                 <div id="checkList"></div>
+                <section class="eng-section readiness-section" aria-label="Engineering readiness">
+                  <header class="eng-section-head">
+                    <span class="eyebrow">Evidence gate</span>
+                    <h3>Engineering readiness</h3>
+                  </header>
+                  <div id="readinessBody"></div>
+                </section>
               </div>
               <div id="tab-references" class="tab-panel">
                 <div class="ref-toolbar">
@@ -409,15 +706,23 @@
       </div>
       <div class="library-actions">
         <button class="btn primary" id="btnNewDesignTop">New design</button>
+        <button class="btn ghost" id="btnLibraryUndo" hidden title="Return to the design that was open before this one">Undo open</button>
         <button class="btn ghost" id="btnRefreshDesigns">Refresh</button>
       </div>
     </header>
     <div class="library-section">
       <div class="library-section-head">
         <h2>Starters</h2>
-        <span>Three original parametric designs</span>
+        <span>Five source-grounded parametric designs</span>
       </div>
       <div id="starterGallery" class="starter-gallery"></div>
+    </div>
+    <div class="library-section">
+      <div class="library-section-head">
+        <h2>Advanced benchmarks</h2>
+        <span>Original automaton studies · independent geometry</span>
+      </div>
+      <div id="benchmarkGallery" class="starter-gallery"></div>
     </div>
     <div class="library-section">
       <div class="library-section-head">
@@ -427,6 +732,37 @@
       <div id="designGrid" class="library-grid">
         <div class="empty-note">Loading designs…</div>
       </div>
+    </div>
+  </section>
+
+  <!-- ── Settings workspace ───────────────────────────────────────────── -->
+  <section id="settingsWorkspace" class="settings-workspace" aria-label="Settings">
+    <header class="library-head">
+      <div>
+        <span class="eyebrow">Configuration</span>
+        <h1>Settings</h1>
+        <p>Endpoints and model names are saved on the server. Session keys are kept in server memory only and are managed under AI provider.</p>
+      </div>
+      <div class="library-actions">
+        <button class="btn ghost" id="btnSettingsBack">Back to design</button>
+      </div>
+    </header>
+    <div id="settingsBox" class="settings-box settings-page" hidden>
+      <section class="settings-card">
+        <h2>Model and research</h2>
+        <div class="settings-grid">
+          <label>Provider <input id="setProvider" placeholder="openai-compatible"></label>
+          <label>Endpoint <input id="setUrl" placeholder="https://…/v1"></label>
+          <label>Model <input id="setModel" placeholder="gpt-4o-mini"></label>
+          <label>Vision model <input id="setVision" placeholder="optional"></label>
+          <label>Search endpoint <input id="setSearchUrl" placeholder="optional JSON search URL"></label>
+        </div>
+        <div class="settings-foot">
+          <span id="settingsHint">Endpoints and models are non-secret. Use AI provider for session keys.</span>
+          <button class="btn small" id="btnProviderSettings">AI provider</button>
+          <button class="btn small primary" data-settings-save="1">Save settings</button>
+        </div>
+      </section>
     </div>
   </section>
 
@@ -469,21 +805,6 @@
       <div id="assistantFocus" class="assistant-focus" hidden>
         <span>Scoped to</span><b id="assistantFocusName">—</b>
         <button data-focus-clear title="Remove the component scope">clear</button>
-      </div>
-
-      <div id="settingsBox" class="settings-box" hidden>
-        <div class="settings-grid">
-          <label>Provider <input id="setProvider" placeholder="openai-compatible"></label>
-          <label>Endpoint <input id="setUrl" placeholder="https://…/v1"></label>
-          <label>Model <input id="setModel" placeholder="gpt-4o-mini"></label>
-          <label>Vision model <input id="setVision" placeholder="optional"></label>
-          <label>Search endpoint <input id="setSearchUrl" placeholder="optional JSON search URL"></label>
-        </div>
-        <div class="settings-foot">
-          <span id="settingsHint">Endpoints and models are non-secret. Use AI provider for session keys.</span>
-          <button class="btn small" id="btnProviderSettings">AI provider</button>
-          <button class="btn small primary" data-settings-save="1">Save settings</button>
-        </div>
       </div>
 
       <div id="chatStatus" class="chat-status" hidden></div>

@@ -104,7 +104,11 @@ class AgentOrchestrator:
             before_spec = self.studio.spec.copy()
             before_checks = list(self.studio.checks or [])
             locks_before = set(before_spec.locks)
-            state.before_checksum = before_spec.get("derived.checksum") or ""
+            # ``spec`` is the editable source document; ``solved`` carries the
+            # derived checksum shown in the UI and used for revision fences.
+            state.before_checksum = str(
+                self.studio.solved.get("derived.checksum")
+                or before_spec.get("derived.checksum") or "")
             self._emit(TimelineEvent(
                 kind="run", title="Agent run started",
                 detail=request[:220], status="running",
@@ -194,7 +198,9 @@ class AgentOrchestrator:
                     self._emit(TimelineEvent(kind="conflict", title="Stale commit rejected",
                                              detail=str(exc), status="error"))
 
-            state.after_checksum = self.studio.spec.get("derived.checksum") or ""
+            state.after_checksum = str(
+                self.studio.solved.get("derived.checksum")
+                or self.studio.spec.get("derived.checksum") or "")
             state.finished_at = round(__import__("time").time(), 3)
             state.final_message = final_text
             if state.status in ("running", ""):
@@ -678,7 +684,9 @@ def apply_variant(session, variant: dict, *, mode: str = "autonomous",
         before_spec = session.studio.spec.copy()
         before_checks = list(session.studio.checks or [])
         locks_before = set(before_spec.locks)
-        state.before_checksum = before_spec.get("derived.checksum") or ""
+        state.before_checksum = str(
+            session.studio.solved.get("derived.checksum")
+            or before_spec.get("derived.checksum") or "")
         executor = ToolExecutor(studio=session.studio, session=session,
                                 emit=emit, control=control, approval_mode=mode)
         result = executor.execute(ToolCall(

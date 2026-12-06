@@ -595,7 +595,8 @@ def refine(spec: Spec, measurements: Iterable[Measurement | dict], *,
         current_score = best["score"]
         applied.append({
             "path": op["path"], "from": op.get("from"),
-            "to": op["value"], "measurement_id": op.get("measurement_id"),
+            "value": op["value"], "to": op["value"],
+            "measurement_id": op.get("measurement_id"),
         })
         remaining = [item for item in remaining if item["path"] != op["path"]]
         trace.append({
@@ -610,8 +611,10 @@ def refine(spec: Spec, measurements: Iterable[Measurement | dict], *,
         if before != after:
             diff.append({"path": item["path"], "from": before, "to": after})
     failed = [item for item in proposal["blocked"]]
-    failed += [{"target": op["target"], "reason": "not used by refinement"}
-               for op in remaining]
+    # Proposal ops are addressed by ``path``; blocked rows use ``target``.
+    # Both shapes reach this report, so keep the field that is actually present.
+    failed += [{"target": op.get("target") or op.get("path") or "",
+                "reason": "not used by refinement"} for op in remaining]
     return {
         "schema_version": RECONSTRUCTION_SCHEMA_VERSION,
         "kind": "refinement",

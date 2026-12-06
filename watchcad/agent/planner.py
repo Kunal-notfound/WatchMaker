@@ -13,6 +13,7 @@ import copy
 import re
 from typing import Any
 
+from .. import custom_geometry
 from ..nlp import parse
 from ..components import (
     allows_path, component_for_path, resolve_component, UnknownComponent,
@@ -68,6 +69,35 @@ _UNDO = re.compile(r"\b(undo|revert|roll back|go back|previous version)\b", re.I
 _REDO = re.compile(r"\b(redo|restore|forward)\b", re.I)
 _MODIFY = re.compile(r"\b(make|change|set|use|add|remove|swap|switch|"
                      r"should be|want|give it|design|build me)\b", re.I)
+_CUSTOM_TARGET = re.compile(
+    r"\b(custom|authored|orb|sphere|ball|planet|globe|torus|donut|annulus|"
+    r"arc|sector|knurled|perforated|disc|disk|rounded slab|ribbon|bar|"
+    r"bridge|bracket|gear|pinion|collar|hoop)\b", re.I)
+_CUSTOM_ADD = re.compile(r"\b(add|create|insert|place|model)\b", re.I)
+_CUSTOM_REMOVE = re.compile(r"\b(remove|delete|drop)\b", re.I)
+_CUSTOM_PATTERN = re.compile(r"\b(pattern|repeat|array|duplicate|copy)\b", re.I)
+_CUSTOM_UPDATE = re.compile(r"\b(make|change|set|turn|move|rotate|scale|colour|color)\b", re.I)
+_BREP_TARGET = re.compile(
+    r"\b(b-?rep|boolean|cad|solid|feature|features|fillet|chamfer|shell|"
+    r"hollow|hole|cavity|extrude|extrusion|revolve|revolved|spring|coil|"
+    r"flange|profile)\b", re.I)
+_BREP_ACTION = re.compile(
+    r"\b(add|create|insert|place|model|cut|cavity|hole|fillet|round|chamfer|"
+    r"shell|hollow|extrude|revolve|author|update|remove|delete|change|resize)\b",
+    re.I)
+
+
+def _looks_like_brep_feature(request: str) -> bool:
+    text = str(request or "")
+    return bool(_BREP_TARGET.search(text) and _BREP_ACTION.search(text))
+
+
+def _looks_like_custom_geometry(request: str) -> bool:
+    text = str(request or "")
+    if not _CUSTOM_TARGET.search(text):
+        return False
+    return bool(_CUSTOM_ADD.search(text) or _CUSTOM_REMOVE.search(text)
+                or _CUSTOM_PATTERN.search(text) or _CUSTOM_UPDATE.search(text))
 
 
 def detect_intent(request: str) -> Intent:
@@ -79,6 +109,10 @@ def detect_intent(request: str) -> Intent:
         return Intent("undo", objective, 0.95)
     if _REDO.search(low):
         return Intent("redo", objective, 0.9)
+    if _looks_like_brep_feature(text):
+        return Intent("brep_features", objective, 0.88)
+    if _looks_like_custom_geometry(text):
+        return Intent("custom_geometry", objective, 0.86)
     if _VARIATIONS.search(low):
         return Intent("variations", objective, 0.9)
     if _CRITIC.search(low):
@@ -153,6 +187,247 @@ def _step(title: str, tool: str = "", arguments: dict | None = None,
                     reason=reason, iteration=iteration)
 
 
+def _find_custom_part(request: str, parts: dict) -> str | None:
+    lowered = str(request or "").lower()
+    best: tuple[int, str] | None = None
+    for key, raw in (parts or {}).items():
+        label = str(raw.get("label", key)).lower()
+        for name in (str(key).lower(), label):
+            if not name or len(name) < 3:
+                continue
+            if name in lowered and (best is None or len(name) > best[0]):
+                best = (len(name), str(key))
+    return best[1] if best else None
+
+
+def _find_feature(request: str, document: dict) -> str | None:
+    lowered = str(request or "").lower()
+    best: tuple[int, str] | None = None
+    for key in (document or {}):
+        name = str(key).lower()
+        if name and name in lowered and (best is None or len(name) > best[0]):
+            best = (len(name), str(key))
+    return best[1] if best else None
+
+
+def _number_after(text: str, *words: str, default: float) -> float:
+    joined = "|".join(re.escape(word) for word in words)
+    match = re.search(
+        rf"(?:{joined})\s*(?:of|is|=|:|at)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:mm)?",
+        text, re.I)
+    return float(match.group(1)) if match else default
+
+
+def _unique_feature_id(document: dict, base: str) -> str:
+    candidate = re.sub(r"[^a-z0-9_-]+", "_", base.lower()).strip("_") or "feature"
+    candidate = candidate[:52]
+    if candidate not in document:
+        return candidate
+    index = 2
+    while f"{candidate}_{index}" in document:
+        index += 1
+    return f"{candidate}_{index}"
+
+
+def _feature_from_request(request: str, document: dict) -> dict | None:
+    """Translate a bounded local request into one feature record."""
+    text = str(request or "").lower()
+    if "spring" in text or "coil" in text:
+        base = "spring"
+        kind = "spring"
+        params = {
+            "radius_mm": _number_after(text, "coil radius", "spring radius",
+                                       "radius", default=1.4),
+            "wire_radius_mm": _number_after(text, "wire radius", "wire",
+                                            default=0.16),
+            "height_mm": _number_after(text, "height", default=6.0),
+            "turns": _number_after(text, "turns", default=5.0),
+        }
+    elif "tube" in text or "ring" in text:
+        base = "tube"
+        kind = "tube"
+        outer = _number_after(text, "outer radius", "outer", "radius",
+                              default=3.0)
+        inner = _number_after(text, "inner radius", "inner",
+                              default=max(0.05, outer * 0.6))
+        params = {"outer_radius_mm": outer, "inner_radius_mm": inner,
+                  "height_mm": _number_after(text, "height", default=1.0)}
+    elif "disc" in text or "disk" in text or "cylinder" in text:
+        base = "disc"
+        kind = "disc"
+        params = {
+            "radius_mm": _number_after(text, "radius", default=5.0),
+            "height_mm": _number_after(text, "height", default=1.0),
+        }
+    elif "box" in text or "slab" in text or "block" in text:
+        base = "box"
+        kind = "box"
+        match = re.search(
+            r"([0-9]+(?:\.[0-9]+)?)\s*(?:x|by)\s*([0-9]+(?:\.[0-9]+)?)"
+            r"\s*(?:x|by)\s*([0-9]+(?:\.[0-9]+)?)", text)
+        size = ([float(match.group(1)), float(match.group(2)),
+                 float(match.group(3))] if match else [12.0, 8.0, 2.0])
+        params = {"size_mm": size}
+    else:
+        return None
+    return {
+        "id": _unique_feature_id(document, base),
+        "kind": kind,
+        "parameters": params,
+        "inputs": [],
+        "role": "custom",
+        "material": "steel",
+        "color": "#b9c2cc",
+        "note": "agent-authored analytic B-rep feature; inferred presentation CAD",
+        "transform": {"position_mm": [0.0, 0.0, 0.0]},
+    }
+
+
+def _plan_brep_features(request: str, studio, plan: LocalPlan) -> LocalPlan:
+    document = studio.spec.get("custom.features") or {}
+    plan.notes.append(
+        "B-rep features are analytic solids shared by the viewer and editable STEP")
+    plan.steps.append(_step(
+        "Read the current B-rep feature graph", "list_brep_features",
+        {"include_report": False}, "edits are relative to the current CAD document"))
+    text = str(request or "").lower()
+    target = _find_feature(request, document)
+    if _CUSTOM_REMOVE.search(request):
+        if target is None:
+            plan.questions.append("Which B-rep feature id should be removed?")
+            plan.notes.append("remove request did not name a known B-rep feature")
+            return plan
+        plan.steps.append(_step(
+            f"Remove B-rep feature {target}", "remove_brep_feature", {"id": target},
+            "dependent features are rebuilt from the remaining graph"))
+    elif re.search(r"\b(fillet|chamfer|shell|hollow)\b", text):
+        if target is None:
+            plan.questions.append(
+                "Which B-rep feature should receive the fillet, chamfer or shell?")
+            plan.notes.append("the modifier request did not name a known feature")
+            return plan
+        if re.search(r"\bfillet\b", text):
+            kind, key = "fillet", "radius_mm"
+        elif re.search(r"\bchamfer\b", text):
+            kind, key = "chamfer", "length_mm"
+        else:
+            kind, key = "shell", "thickness_mm"
+        feature_id = _unique_feature_id(document, f"{target}_{kind}")
+        plan.steps.append(_step(
+            f"{kind.capitalize()} B-rep feature {target}", "add_brep_feature",
+            {"feature": {"id": feature_id, "kind": kind,
+                         "parameters": {key: _number_after(text, "radius",
+                                                          "distance", "thickness",
+                                                          default=0.4)},
+                         "inputs": [target]}},
+            "add one explicit CAD modifier on the named input"))
+    elif re.search(r"\b(hole|cavity|cut|pocket)\b", text):
+        if target is None:
+            plan.questions.append("Which B-rep feature should be cut or drilled?")
+            plan.notes.append("the cut request did not name a known feature")
+            return plan
+        cutter_id = _unique_feature_id(document, f"{target}_cutter")
+        cut_id = _unique_feature_id(document, f"{target}_cut")
+        transform = (document.get(target) or {}).get("transform") or {}
+        position = list(transform.get("position_mm") or [0.0, 0.0, 0.0])
+        radius = _number_after(text, "radius", "hole", default=1.5)
+        plan.steps.append(_step(
+            f"Create a cutter for {target}", "add_brep_feature",
+            {"feature": {"id": cutter_id, "kind": "disc",
+                         "parameters": {"radius_mm": radius, "height_mm": 80.0},
+                         "transform": {"position_mm": [position[0], position[1],
+                                                       position[2] - 1.0]}}},
+            "the cutter is a separate, editable analytic solid"))
+        plan.steps.append(_step(
+            f"Subtract the cutter from {target}", "add_brep_feature",
+            {"feature": {"id": cut_id, "kind": "difference",
+                         "inputs": [target, cutter_id]}},
+            "the boolean is a real B-rep feature with explicit inputs"))
+    elif _CUSTOM_ADD.search(request):
+        feature = _feature_from_request(request, document)
+        if feature is None:
+            plan.questions.append(
+                "Which B-rep primitive (box, disc, tube or spring) and dimensions?")
+            plan.notes.append(
+                "the add request did not map to a bounded analytic primitive")
+            return plan
+        plan.steps.append(_step(
+            f"Add analytic B-rep feature {feature['id']}", "add_brep_feature",
+            {"feature": feature}, "write a typed feature record, not a mesh"))
+    elif target is not None:
+        plan.steps.append(_step(
+            f"Inspect B-rep feature {target}", "inspect_brep_features", {},
+            "report the measured solid without changing it"))
+        plan.notes.append("no bounded update was inferred; the target is unchanged")
+        return plan
+    else:
+        plan.questions.append(
+            "Which B-rep feature should change, and what parameter or boolean?")
+        plan.notes.append("the request did not map to a bounded CAD edit")
+        return plan
+    plan.steps.append(_step("Recompute derived dimensions", "run_solver", {},
+                            "geometry is a pure function of the spec"))
+    plan.steps.append(_step("Verify the changed design", "run_verification", {},
+                            "no success is claimed before verification"))
+    return plan
+
+
+def _plan_custom_geometry(request: str, studio, plan: LocalPlan) -> LocalPlan:
+    parts = studio.spec.get("custom.parts") or {}
+    plan.notes.append(
+        "authored geometry is editable presentation geometry, not manufacturing CAD")
+    plan.steps.append(_step(
+        "Read the current authored parts", "get_current_spec", {"full": False},
+        "changes are relative to the current design"))
+    if _CUSTOM_PATTERN.search(request):
+        args = custom_geometry.parse_pattern_request(request, parts)
+        if args is None:
+            plan.questions.append(
+                "Which authored part should be patterned, and how many copies?")
+            plan.notes.append("the pattern request did not name a known authored part")
+            return plan
+        plan.steps.append(_step(
+            f"Pattern {args['source']} into {args['copies']} copy/copies",
+            "pattern_custom_part", args,
+            "each copy is an independently editable part record"))
+    elif _CUSTOM_REMOVE.search(request):
+        part_id = _find_custom_part(request, parts)
+        if part_id is None:
+            plan.questions.append("Which authored part id should be removed?")
+            plan.notes.append("remove request did not name a known authored part")
+            return plan
+        plan.steps.append(_step(
+            f"Remove authored part {part_id}", "remove_custom_part",
+            {"id": part_id}, "remove only the named part"))
+    elif _CUSTOM_ADD.search(request):
+        part = custom_geometry.parse_custom_part_request(request)
+        if part is None:
+            plan.questions.append(
+                "Which primitive, size and placement should the authored part have?")
+            plan.notes.append(
+                "the add request did not map to a bounded primitive and size")
+            return plan
+        plan.steps.append(_step(
+            f"Add authored {part['primitive']} part {part['id']}",
+            "add_custom_part", {"part": part},
+            "write a validated part record, not raw mesh data"))
+    else:
+        parsed = custom_geometry.parse_custom_update_request(request, parts)
+        if parsed is None or not parsed.get("changes"):
+            plan.questions.append(
+                "Which authored part and which presentation property should change?")
+            plan.notes.append("the edit did not map to a validated authored field")
+            return plan
+        plan.steps.append(_step(
+            f"Update authored part {parsed['id']}", "update_custom_part", parsed,
+            "merge only the requested fields into that part"))
+    plan.steps.append(_step("Recompute derived dimensions", "run_solver", {},
+                            "geometry is a pure function of the spec"))
+    plan.steps.append(_step("Verify the changed design", "run_verification", {},
+                            "no success is claimed before verification"))
+    return plan
+
+
 def plan_local(request: str, studio, session=None, *, mode: str = "autonomous",
                use_llm: bool = False, focus=None) -> LocalPlan:
     """A complete local plan for the current request."""
@@ -169,6 +444,12 @@ def plan_local(request: str, studio, session=None, *, mode: str = "autonomous",
         plan.steps.append(_step("Restore the next design version", "redo",
                                 reason="the user asked to go forward"))
         return plan
+
+    if intent.name == "custom_geometry":
+        return _plan_custom_geometry(request, studio, plan)
+
+    if intent.name == "brep_features":
+        return _plan_brep_features(request, studio, plan)
 
     if intent.name == "variations":
         plan.steps.append(_step("Read the current design", "get_current_spec",

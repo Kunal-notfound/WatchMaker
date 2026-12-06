@@ -66,7 +66,7 @@ MUTATING_TOOLS = {"update_spec", "apply_patch"}
 # critiques and reference lookups stay conversation and are answered honestly as
 # "no model configured" rather than being turned into a speculative CAD run.
 LOCAL_ACTION_INTENTS = {"modify", "repair", "build", "verify", "variations",
-                        "undo", "redo"}
+                        "custom_geometry", "brep_features", "undo", "redo"}
 
 
 def _now() -> float:

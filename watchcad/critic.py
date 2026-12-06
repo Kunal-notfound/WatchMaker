@@ -661,9 +661,14 @@ def _ergonomics(spec, checks, scene) -> dict:
         findings.append(_finding(
             "strength", f"Lug-to-lug is {l2l:.1f} mm, within a usual daily-wear range."))
 
-    if d > 46:
+    if d > 50:
         score -= 10
         findings.append(_finding("risk", f"A {d:.1f} mm case is oversized for many wrists."))
+    elif d > 46:
+        score -= 5
+        findings.append(_finding(
+            "note", f"A {d:.1f} mm case is large; confirm the intended wearer and "
+                    "whether the source documents that size."))
     elif d > 44:
         score -= 5
         findings.append(_finding(

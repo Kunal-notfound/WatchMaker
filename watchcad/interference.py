@@ -256,7 +256,7 @@ def _point_in_mesh(point, triangles) -> bool:
 
 
 def _compare_triangle_sets(left: list, right: list, *, clearance: float,
-                           max_tests: int) -> dict:
+                           max_tests: int, allow_nesting: bool = True) -> dict:
     tested = 0
     hits: list[dict] = []
     truncated = False
@@ -279,9 +279,11 @@ def _compare_triangle_sets(left: list, right: list, *, clearance: float,
                             "sampled": True}
         if truncated:
             break
-    if not hits and left and right:
-        # Surface crossings catch most contacts; this parity check also catches
-        # a small closed part nested entirely inside a larger closed part.
+    if not hits and left and right and allow_nesting:
+        # Surface crossings catch most contacts; the parity check catches a
+        # small closed part nested inside a larger closed part.  It is only
+        # meaningful when both sampled sets describe complete closed meshes:
+        # a truncated sample of an annulus looks solid to a parity ray.
         for triangle in left[:8]:
             if _point_in_mesh(triangle[0], right):
                 hits.append({"left_vertex_inside_right": True,
@@ -342,13 +344,19 @@ def interference_report(scene: dict, *, clearance_mm: float = DEFAULT_CLEARANCE_
                 right_triangles = _sample_faces(right["part"], cap)
                 pair["narrow_phase"] = _compare_triangle_sets(
                     left_triangles, right_triangles,
-                    clearance=clearance, max_tests=test_cap)
+                    clearance=clearance, max_tests=test_cap,
+                    allow_nesting=(len(getattr(left["part"], "faces", []) or []) <= cap
+                                   and len(getattr(right["part"], "faces", []) or []) <= cap))
             pairs.append(pair)
     conflicts = [pair for pair in pairs
                  if (pair.get("narrow_phase") or {}).get("intersection_detected")]
+    crystal_conflicts = [pair for pair in conflicts
+                         if not pair["expected_interface"]
+                         and ("crystal" in (pair["a"], pair["b"]))]
     truncated = any((pair.get("narrow_phase") or {}).get("truncated") for pair in pairs)
     review_pairs = [pair for pair in pairs if pair["action"] == "review"]
-    status = "review" if conflicts else ("unknown" if truncated else "pass")
+    status = ("fail" if crystal_conflicts else "review" if conflicts
+              else "unknown" if truncated else "pass")
     return {
         "schema_version": INTERFERENCE_SCHEMA_VERSION,
         "kind": "interference",
@@ -362,6 +370,7 @@ def interference_report(scene: dict, *, clearance_mm: float = DEFAULT_CLEARANCE_
                                           if pair["expected_interface"]),
             "review_pairs": len(review_pairs),
             "approximate_intersections": len(conflicts),
+            "crystal_intersections": len(crystal_conflicts),
             "truncated": truncated,
             "status": status,
         },
@@ -372,6 +381,7 @@ def interference_report(scene: dict, *, clearance_mm: float = DEFAULT_CLEARANCE_
             "broad phase uses exact mesh AABBs; narrow phase samples triangles",
             "sampling can miss a small local interference; truncated checks are reported",
             "expected interfaces are assembly groupings, not tolerance validation",
+            "a sampled crystal intersection gates the report to fail, but clearance is not certified",
             "no solid-kernel boolean, tolerance stack or physical collision simulation",
         ],
     }

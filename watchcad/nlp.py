@@ -497,7 +497,7 @@ SYSTEM_PROMPT = """You convert a watch design request into spec patches.
 You never output geometry, coordinates, meshes or formulas. You only output JSON.
 
 Schema (dotted paths, values must match the type):
-case.diameter_mm number 30-46; case.thickness_mm number 7-18;
+case.diameter_mm number 30-52; case.thickness_mm number 7-24;
 case.lug_to_lug_mm number 36-56; case.lug_width_mm number 16-24;
 case.material one of 316L stainless steel|titanium|bronze|ceramic|carbon;
 case.finish one of brushed|polished|bead-blasted|PVD black|two-tone;

@@ -8,12 +8,14 @@ working copy; committing that copy to the live studio is the orchestrator's job.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import math
 import os
 from typing import Any, Callable
 
+from .. import brep, custom_geometry
 from ..build import build, slugify
 from ..components import (
     UnknownComponent, allows_path, component_context, component_for_path,
@@ -131,6 +133,82 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         "levels and assembly bounds. Optionally focus on one part name.",
         _obj({"part": _STRING, "include_bounds": _BOOL}),
     ),
+    "list_custom_parts": ToolSpec(
+        "list_custom_parts",
+        "List the validated runtime-authored parts with primitive, placement, "
+        "role, motion, provenance and measured scene bounds. Read-only.",
+        _obj({"include_bounds": _BOOL}),
+    ),
+    "add_custom_part": ToolSpec(
+        "add_custom_part",
+        "Add one validated parametric part record to custom.parts. The primitive, "
+        "size, placement, material, finish, provenance note and optional motion "
+        "are all explicit. No raw mesh bytes or code are accepted.",
+        _obj({"part": {"type": "object"}, "note": _STRING}, ["part"]),
+        mutating=True, read_only=False,
+    ),
+    "update_custom_part": ToolSpec(
+        "update_custom_part",
+        "Change one authored part by merging validated fields into its record. "
+        "Other parts and every starter part remain untouched.",
+        _obj({"id": _STRING, "changes": {"type": "object"},
+              "note": _STRING}, ["id", "changes"]),
+        mutating=True, read_only=False,
+    ),
+    "remove_custom_part": ToolSpec(
+        "remove_custom_part",
+        "Remove one authored part from custom.parts by id without touching any "
+        "other part.",
+        _obj({"id": _STRING, "note": _STRING}, ["id"]),
+        mutating=True, read_only=False,
+    ),
+    "pattern_custom_part": ToolSpec(
+        "pattern_custom_part",
+        "Create bounded circular or linear copies of an existing authored part. "
+        "Each copy is a normal validated, editable part record with its own id.",
+        _obj({"source": _STRING, "copies": _INT, "mode": _STRING,
+              "radius_mm": _NUMBER, "step_mm": _NUMBER,
+              "prefix": _STRING, "note": _STRING}, ["source"]),
+        mutating=True, read_only=False,
+    ),
+    "list_brep_features": ToolSpec(
+        "list_brep_features",
+        "List the canonical analytic B-rep feature graph: primitives, booleans, "
+        "fillets, chamfers, shells and holes, with dependency inputs. Read-only.",
+        _obj({"include_report": _BOOL}),
+    ),
+    "add_brep_feature": ToolSpec(
+        "add_brep_feature",
+        "Add one real analytic CAD feature to custom.features. Primitive kinds "
+        "include box, disc, tube, frustum, sphere, torus, extrude, revolve, "
+        "gear, prism, cone, chamfered_disc, dome, lens, arc_ring, knurled_disc, "
+        "perforated_disc and sweep_ribbon; modifiers are fillet, chamfer, shell "
+        "and holes; booleans are union, difference and intersection. Inputs name "
+        "existing feature ids. The solid is used for both the viewer and STEP.",
+        _obj({"feature": {"type": "object"}, "note": _STRING}, ["feature"]),
+        mutating=True, read_only=False,
+    ),
+    "update_brep_feature": ToolSpec(
+        "update_brep_feature",
+        "Merge validated changes into one B-rep feature record. Dependants are "
+        "rebuilt automatically; unrelated features and scene parts are untouched.",
+        _obj({"id": _STRING, "changes": {"type": "object"},
+              "note": _STRING}, ["id", "changes"]),
+        mutating=True, read_only=False,
+    ),
+    "remove_brep_feature": ToolSpec(
+        "remove_brep_feature",
+        "Remove one B-rep feature and every feature that depends on it. Refuses "
+        "when an unrelated feature would be lost.",
+        _obj({"id": _STRING, "note": _STRING}, ["id"]),
+        mutating=True, read_only=False,
+    ),
+    "inspect_brep_features": ToolSpec(
+        "inspect_brep_features",
+        "Build the B-rep feature graph with the CAD kernel and report each root "
+        "solid's validity, measured volume, bounds and feature count. Read-only.",
+        _obj({}),
+    ),
     "update_spec": ToolSpec(
         "update_spec",
         "Set one validated specification field. Rejects derived fields, locked "
@@ -187,6 +265,41 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         "Retrieve one public http(s) source and return its readable text, URL "
         "and retrieval timestamp. Use it before citing a web snippet as fact.",
         _obj({"url": _STRING}, ["url"]),
+    ),
+    "resolve_watch_model": ToolSpec(
+        "resolve_watch_model",
+        "Resolve a watch name, brand, reference or image description to exact "
+        "publicly documented model candidates. Returns ranked candidates and "
+        "explicit ambiguity; it never guesses an unpublished variant.",
+        _obj({"query": _STRING, "images": {"type": "array", "items": _ANY}},
+             ["query"]),
+    ),
+    "research_watch": ToolSpec(
+        "research_watch",
+        "Research a named watch or reference from the curated source-grounded "
+        "catalogue. Every parameter carries its URL, quote, timestamp, confidence, "
+        "status and uncertainty; conflicting claims stay visible and are never "
+        "averaged or silently selected.",
+        _obj({"query": _STRING, "include_web": _BOOL}, ["query"]),
+    ),
+    "analyse_watch_media": ToolSpec(
+        "analyse_watch_media",
+        "Run one replaceable mechanical-intelligence adapter on supplied image "
+        "features, measurements or motion samples. Results are capped, evidenced "
+        "and advisory; no adapter claims an exact watch identity or changes the spec.",
+        _obj({"task": _STRING, "adapter": _STRING,
+              "features": {"type": "array", "items": {"type": "object"}},
+              "reference_ids": {"type": "array", "items": _STRING},
+              "payload": {"type": "object"}}, ["task"]),
+    ),
+    "synthesise_mechanism": ToolSpec(
+        "synthesise_mechanism",
+        "Generate reviewable hidden-mechanism hypotheses, constraint solutions, "
+        "an editable parametric assembly, kinematic samples and validation for the "
+        "current design. Plausible layouts remain unconfirmed hypotheses until a "
+        "human reviews discriminating evidence.",
+        _obj({"query": _STRING, "observations": {
+            "type": "array", "items": {"type": "object"}}}),
     ),
     "undo_design": ToolSpec(
         "undo_design",
@@ -255,6 +368,10 @@ def _allowed_path(path: str) -> bool:
         return True
     if path.startswith("movement.complications."):
         return True
+    if path == "custom.parts" or path.startswith("custom.parts."):
+        return True
+    if path == "custom.features" or path.startswith("custom.features."):
+        return True
     return path in FIELDS
 
 
@@ -283,6 +400,34 @@ def _check_focus(ctx: ToolContext, path: str) -> None:
 def _validate_value(studio, path: str, value) -> None:
     if not _allowed_path(path):
         raise ToolError(f"{path} is not a writable specification field")
+    if path == "custom.parts" or path.startswith("custom.parts."):
+        candidate_parts = deepcopy(studio.spec.get("custom.parts") or {})
+        if path == "custom.parts":
+            candidate_parts = value
+        else:
+            part_id = path.split(".", 2)[2]
+            row = deepcopy(value)
+            if isinstance(row, dict) and "id" not in row:
+                row["id"] = part_id
+            candidate_parts[part_id] = row
+        issues = custom_geometry.validate_parts(candidate_parts)
+        errors = [item for item in issues if item.get("level") == "error"]
+        if errors:
+            raise ToolError("; ".join(item["message"] for item in errors))
+    if path == "custom.features" or path.startswith("custom.features."):
+        candidate_features = deepcopy(studio.spec.get("custom.features") or {})
+        if path == "custom.features":
+            candidate_features = value
+        else:
+            feature_id = path.split(".", 2)[2]
+            row = deepcopy(value)
+            if isinstance(row, dict) and "id" not in row:
+                row["id"] = feature_id
+            candidate_features[feature_id] = row
+        issues = brep.validate_feature_document(candidate_features)
+        errors = [item for item in issues if item.get("level") == "error"]
+        if errors:
+            raise ToolError("; ".join(item["message"] for item in errors))
     if path == "movement.complications":
         if not isinstance(value, dict):
             raise ToolError("movement.complications must be an object of module ids")
@@ -345,7 +490,7 @@ def get_current_spec(ctx: ToolContext, full: bool = False, **_) -> dict:
     data = spec.to_dict().get("data", {})
     if not full:
         data = {key: data.get(key, {}) for key in
-                ("case", "dial", "hands", "movement", "quartz", "meta")}
+                ("case", "dial", "hands", "movement", "quartz", "custom", "meta")}
         data["derived"] = {
             key: (spec.get("derived." + key) or {})
             for key in ("stack", "barrel", "torque", "checksum",
@@ -655,6 +800,338 @@ def inspect_geometry(ctx: ToolContext, part: str = "", include_bounds: bool = Tr
 
 
 # ---------------------------------------------------------------------------
+# Structured custom geometry tools
+# ---------------------------------------------------------------------------
+
+def _deep_merge(base: dict, changes: dict) -> dict:
+    out = deepcopy(base)
+    for key, value in changes.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = deepcopy(value)
+    return out
+
+
+def _check_custom_locks(ctx: ToolContext, ids) -> None:
+    locks = set(ctx.studio.spec.locks or ())
+    if "custom.parts" in locks:
+        raise ToolDenied("custom.parts is locked by the user and cannot be changed")
+    blocked = sorted(pid for pid in ids if f"custom.parts.{pid}" in locks)
+    if blocked:
+        raise ToolDenied("locked authored part(s): " + ", ".join(blocked))
+
+
+def _write_custom_parts(ctx: ToolContext, parts: dict, note: str, message: str) -> dict:
+    ctx.check()
+    _check_focus(ctx, "custom.parts")
+    _validate_value(ctx.studio, "custom.parts", parts)
+    before = ctx.studio.spec.copy()
+    if not ctx.studio.spec.set(
+            "custom.parts", parts, tag="agent",
+            note=note or "structured authored geometry; presentation only"):
+        raise ToolDenied("custom.parts could not be written; it may be locked")
+    ctx.studio.last_build = None
+    ctx.studio.rebuild()
+    changes = _change_rows(before, ctx.studio.spec)
+    payload = _summary_payload(ctx.studio)
+    scene_part_count = payload["parts"]
+    payload.update({
+        "changes": changes,
+        "count": len(parts or {}),
+        "message": message,
+        "parts": list_custom_parts(ctx, include_bounds=False)["parts"],
+        "custom_part_count": len(parts or {}),
+        "scene_parts": scene_part_count,
+    })
+    return payload
+
+
+def list_custom_parts(ctx: ToolContext, include_bounds: bool = True, **_) -> dict:
+    ctx.check()
+    rows = custom_geometry.describe_parts(
+        ctx.studio.solved, scene=ctx.studio.scene)
+    if not include_bounds:
+        for row in rows:
+            row.pop("bounds", None)
+    return {"parts": rows, "count": len(rows),
+            "message": f"{len(rows)} authored part(s)"}
+
+
+def add_custom_part(ctx: ToolContext, part: dict, note: str = "", **_) -> dict:
+    ctx.check()
+    if not isinstance(part, dict):
+        raise ToolError("part must be an object")
+    try:
+        record = custom_geometry.normalise_part(part)
+    except custom_geometry.CustomGeometryError as exc:
+        raise ToolError(str(exc)) from exc
+    parts = deepcopy(ctx.studio.spec.get("custom.parts") or {})
+    if record["id"] in parts:
+        raise ToolError(f"custom part {record['id']!r} already exists; update it instead")
+    _check_custom_locks(ctx, [record["id"]])
+    parts[record["id"]] = record
+    return _write_custom_parts(
+        ctx, parts, note,
+        f"added authored part {record['id']} ({record['primitive']})")
+
+
+def update_custom_part(ctx: ToolContext, id: str, changes: dict,
+                       note: str = "", **_) -> dict:
+    ctx.check()
+    part_id = str(id or "").strip().lower()
+    if not part_id:
+        raise ToolError("id is required")
+    if not isinstance(changes, dict) or not changes:
+        raise ToolError("changes must be a non-empty object")
+    parts = deepcopy(ctx.studio.spec.get("custom.parts") or {})
+    if part_id not in parts:
+        raise ToolError(f"unknown custom part {part_id!r}")
+    if "id" in changes and str(changes["id"]) != part_id:
+        raise ToolError("a part's id cannot be changed; add a new part instead")
+    _check_custom_locks(ctx, [part_id])
+    try:
+        merged = custom_geometry.normalise_part(
+            _deep_merge(parts[part_id], changes), index=part_id)
+    except custom_geometry.CustomGeometryError as exc:
+        raise ToolError(str(exc)) from exc
+    parts[part_id] = merged
+    return _write_custom_parts(
+        ctx, parts, note, f"updated authored part {part_id}")
+
+
+def remove_custom_part(ctx: ToolContext, id: str, note: str = "", **_) -> dict:
+    ctx.check()
+    part_id = str(id or "").strip().lower()
+    parts = deepcopy(ctx.studio.spec.get("custom.parts") or {})
+    if part_id not in parts:
+        raise ToolError(f"unknown custom part {part_id!r}")
+    _check_custom_locks(ctx, [part_id])
+    parts.pop(part_id, None)
+    return _write_custom_parts(ctx, parts, note,
+                               f"removed authored part {part_id}")
+
+
+def pattern_custom_part(ctx: ToolContext, source: str, copies: int = 3,
+                        mode: str = "circular", radius_mm: float = 12.0,
+                        step_mm: float = 4.0, prefix: str = "",
+                        note: str = "", **_) -> dict:
+    ctx.check()
+    args = {"source": source, "copies": copies, "mode": mode,
+            "radius_mm": radius_mm, "step_mm": step_mm, "prefix": prefix}
+    parts = deepcopy(ctx.studio.spec.get("custom.parts") or {})
+    try:
+        created = custom_geometry.pattern_parts(parts, args)
+    except custom_geometry.CustomGeometryError as exc:
+        raise ToolError(str(exc)) from exc
+    clash = sorted(set(created) & set(parts))
+    if clash:
+        raise ToolError("pattern ids already exist: " + ", ".join(clash))
+    if len(parts) + len(created) > custom_geometry.MAX_PARTS:
+        raise ToolError(f"a design may contain at most {custom_geometry.MAX_PARTS} "
+                        "authored parts")
+    _check_custom_locks(ctx, created)
+    parts.update(created)
+    return _write_custom_parts(
+        ctx, parts, note,
+        f"created {len(created)} patterned copy/copies of {source}")
+
+
+# ---------------------------------------------------------------------------
+# Structured analytic B-rep feature tools (custom.features)
+# ---------------------------------------------------------------------------
+
+def _check_brep_locks(ctx: ToolContext, ids) -> None:
+    locks = set(ctx.studio.spec.locks or ())
+    if "custom.features" in locks:
+        raise ToolDenied("custom.features is locked by the user and cannot be changed")
+    blocked = sorted(fid for fid in ids if f"custom.features.{fid}" in locks)
+    if blocked:
+        raise ToolDenied("locked B-rep feature(s): " + ", ".join(blocked))
+
+
+def _feature_rows(document: dict) -> list[dict]:
+    rows = []
+    roots = set(brep.feature_roots(document)) if document else set()
+    for feature_id, raw in document.items():
+        try:
+            record = brep.normalise_feature_record(raw, index=str(feature_id))
+        except brep.BRepDocumentError:
+            continue
+        rows.append({
+            "id": record["id"],
+            "kind": record["kind"],
+            "inputs": record["inputs"],
+            "root": record["id"] in roots,
+            "role": record["role"],
+            "material": record["material"],
+            "color": record["color"],
+            "note": record["note"],
+            "transform": record["transform"],
+            "parameters": _clean_json(record["parameters"]),
+        })
+    return rows
+
+
+def _feature_root_report(document: dict) -> dict:
+    """Build the document with the real CAD kernel and measure each root."""
+    try:
+        parts, report = brep.build_feature_document(document)
+    except Exception as exc:  # noqa: BLE001 - surface the kernel error honestly
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}",
+                "solids": [], **({"features": len(document)} if document else {})}
+    solids = []
+    for part in parts:
+        box = part.solid.BoundingBox()
+        solids.append({
+            "id": part.name,
+            "valid": bool(part.valid),
+            "volume_mm3": round(float(part.volume_mm3), 6),
+            "bounds_mm": {
+                "min": [round(value, 4) for value in (box.xmin, box.ymin, box.zmin)],
+                "max": [round(value, 4) for value in (box.xmax, box.ymax, box.zmax)],
+            },
+        })
+    return {"available": True, "error": None, "solids": solids,
+            "roots": report.get("roots", len(parts)),
+            "features": report.get("features", len(document))}
+
+
+def _write_brep_features(ctx: ToolContext, features: dict, note: str,
+                         message: str) -> dict:
+    ctx.check()
+    _check_focus(ctx, "custom.features")
+    _validate_value(ctx.studio, "custom.features", features)
+    before = ctx.studio.spec.copy()
+    if not ctx.studio.spec.set(
+            "custom.features", features, tag="agent",
+            note=note or "analytic B-rep feature document; exports as editable STEP"):
+        raise ToolDenied("custom.features could not be written; it may be locked")
+    ctx.studio.last_build = None
+    ctx.studio.rebuild()
+    changes = _change_rows(before, ctx.studio.spec)
+    payload = _summary_payload(ctx.studio)
+    payload.update({
+        "changes": changes,
+        "count": len(features or {}),
+        "message": message,
+        "features": _feature_rows(features or {}),
+        "roots": brep.feature_roots(features or {}),
+        "brep_feature_count": len(features or {}),
+    })
+    return payload
+
+
+def list_brep_features(ctx: ToolContext, include_report: bool = False, **_) -> dict:
+    ctx.check()
+    document = ctx.studio.spec.get("custom.features") or {}
+    issues = [row for row in brep.validate_feature_document(document)
+              if row.get("level") == "error"]
+    payload = {
+        "features": _feature_rows(document),
+        "roots": brep.feature_roots(document),
+        "count": len(document),
+        "issues": issues,
+        "kinds": list(brep.FEATURE_KINDS),
+        "message": f"{len(document)} B-rep feature(s)",
+    }
+    if include_report and document:
+        payload["report"] = _feature_root_report(document)
+    return payload
+
+
+def add_brep_feature(ctx: ToolContext, feature: dict, note: str = "", **_) -> dict:
+    ctx.check()
+    if not isinstance(feature, dict):
+        raise ToolError("feature must be an object")
+    try:
+        record = brep.normalise_feature_record(feature)
+    except brep.BRepDocumentError as exc:
+        raise ToolError(str(exc)) from exc
+    document = deepcopy(ctx.studio.spec.get("custom.features") or {})
+    if record["id"] in document:
+        raise ToolError(
+            f"B-rep feature {record['id']!r} already exists; update it instead")
+    _check_brep_locks(ctx, [record["id"]])
+    document[record["id"]] = record
+    return _write_brep_features(
+        ctx, document, note,
+        f"added B-rep feature {record['id']} ({record['kind']})")
+
+
+def update_brep_feature(ctx: ToolContext, id: str, changes: dict,
+                        note: str = "", **_) -> dict:
+    ctx.check()
+    feature_id = str(id or "").strip().lower()
+    if not feature_id:
+        raise ToolError("id is required")
+    if not isinstance(changes, dict) or not changes:
+        raise ToolError("changes must be a non-empty object")
+    document = deepcopy(ctx.studio.spec.get("custom.features") or {})
+    if feature_id not in document:
+        raise ToolError(f"unknown B-rep feature {feature_id!r}")
+    if "id" in changes and str(changes["id"]).strip().lower() != feature_id:
+        raise ToolError("a feature's id cannot be changed; add a new feature instead")
+    _check_brep_locks(ctx, [feature_id])
+    try:
+        merged = brep.normalise_feature_record(
+            _deep_merge(document[feature_id], changes), index=feature_id)
+    except brep.BRepDocumentError as exc:
+        raise ToolError(str(exc)) from exc
+    document[feature_id] = merged
+    return _write_brep_features(
+        ctx, document, note, f"updated B-rep feature {feature_id}")
+
+
+def _feature_dependents(document: dict, feature_id: str) -> set[str]:
+    """The removed feature plus every feature that transitively consumes it."""
+    doomed = {feature_id}
+    changed = True
+    while changed:
+        changed = False
+        for fid, raw in document.items():
+            if fid in doomed:
+                continue
+            inputs = raw.get("inputs") or [] if isinstance(raw, dict) else []
+            if any(str(parent) in doomed for parent in inputs):
+                doomed.add(fid)
+                changed = True
+    return doomed
+
+
+def remove_brep_feature(ctx: ToolContext, id: str, note: str = "", **_) -> dict:
+    ctx.check()
+    feature_id = str(id or "").strip().lower()
+    document = deepcopy(ctx.studio.spec.get("custom.features") or {})
+    if feature_id not in document:
+        raise ToolError(f"unknown B-rep feature {feature_id!r}")
+    doomed = _feature_dependents(document, feature_id)
+    _check_brep_locks(ctx, doomed)
+    for doomed_id in sorted(doomed):
+        document.pop(doomed_id, None)
+    removed = sorted(doomed)
+    message = f"removed B-rep feature {feature_id}"
+    if len(removed) > 1:
+        message += " and its dependent feature(s): " + ", ".join(
+            fid for fid in removed if fid != feature_id)
+    return _write_brep_features(ctx, document, note, message)
+
+
+def inspect_brep_features(ctx: ToolContext, **_) -> dict:
+    ctx.check()
+    document = ctx.studio.spec.get("custom.features") or {}
+    report = _feature_root_report(document)
+    return {
+        "features": _feature_rows(document),
+        "roots": brep.feature_roots(document),
+        "count": len(document),
+        "report": report,
+        "message": ("no B-rep features authored" if not document else
+                    f"built {len(report.get('solids', []))} root solid(s)"),
+    }
+
+
+# ---------------------------------------------------------------------------
 # Action tools
 # ---------------------------------------------------------------------------
 
@@ -818,6 +1295,76 @@ def fetch_source(ctx: ToolContext, url: str, **_) -> dict:
     return retrieve(url)
 
 
+def resolve_watch_model(ctx: ToolContext, query: str, images=None, **_) -> dict:
+    ctx.check()
+    from ..watch_research import resolve_model
+
+    candidates = resolve_model(query, images=images or ())
+    return _clean_json({
+        "query": str(query or ""),
+        "candidates": candidates,
+        "identity_status": "resolved" if len(candidates) == 1 else
+                           "ambiguous" if candidates else "unknown",
+        "note": "A candidate is not a confirmed identification; unresolved "
+                "variants require more documentary or measured evidence.",
+    })
+
+
+def research_watch(ctx: ToolContext, query: str, include_web: bool = False,
+                   **_) -> dict:
+    ctx.check()
+    from ..watch_research import ResearchError, research
+
+    try:
+        report = research(query, include_web=bool(include_web))
+    except ResearchError as exc:
+        raise ToolError(str(exc)) from exc
+    report.setdefault("checksum", ctx.studio.solved.get("derived.checksum") or "")
+    return _clean_json(report)
+
+
+def analyse_watch_media(ctx: ToolContext, task: str, adapter: str = "",
+                        features=None, reference_ids=None, payload=None, **_) -> dict:
+    ctx.check()
+    from .. import ml
+
+    data = dict(payload or {})
+    if features is not None:
+        data["features"] = features
+    if reference_ids is not None:
+        data["reference_ids"] = reference_ids
+    try:
+        chosen = ml.get_adapter(task, adapter or None)
+        raw = chosen.run(data)
+        result = ml.normalise_result(
+            task, raw, adapter=chosen.name,
+            evidence=data.get("evidence") or data.get("reference_ids"))
+    except ml.IntelligenceError as exc:
+        raise ToolError(str(exc)) from exc
+    return _clean_json(result)
+
+
+def synthesise_mechanism(ctx: ToolContext, query: str = "",
+                         observations=None, **_) -> dict:
+    ctx.check()
+    from .. import assembly, watch_research
+
+    research = None
+    if query:
+        try:
+            research = watch_research.research(query, include_web=False)
+        except watch_research.ResearchError:
+            research = None
+    try:
+        report = assembly.build_report(
+            ctx.studio.solved, research=research,
+            observations=observations or (),
+            verification=ctx.studio.checks or [])
+    except (assembly.AssemblyError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
+    return _clean_json(report)
+
+
 def _history_move(ctx: ToolContext, action: str) -> dict:
     ctx.check()
     session = ctx.session
@@ -855,6 +1402,16 @@ HANDLERS: dict[str, Callable[..., dict]] = {
     "compare_specs": compare_specs,
     "get_design_history": get_design_history,
     "inspect_geometry": inspect_geometry,
+    "list_custom_parts": list_custom_parts,
+    "add_custom_part": add_custom_part,
+    "update_custom_part": update_custom_part,
+    "remove_custom_part": remove_custom_part,
+    "pattern_custom_part": pattern_custom_part,
+    "list_brep_features": list_brep_features,
+    "add_brep_feature": add_brep_feature,
+    "update_brep_feature": update_brep_feature,
+    "remove_brep_feature": remove_brep_feature,
+    "inspect_brep_features": inspect_brep_features,
     "update_spec": update_spec,
     "apply_patch": apply_patch,
     "run_solver": run_solver,
@@ -863,6 +1420,10 @@ HANDLERS: dict[str, Callable[..., dict]] = {
     "lookup_reference": lookup_reference,
     "research_topic": research_topic,
     "fetch_source": fetch_source,
+    "resolve_watch_model": resolve_watch_model,
+    "research_watch": research_watch,
+    "analyse_watch_media": analyse_watch_media,
+    "synthesise_mechanism": synthesise_mechanism,
     "undo_design": undo_design,
     "redo_design": redo_design,
 }

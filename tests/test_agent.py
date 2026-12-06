@@ -376,6 +376,8 @@ class AgentApiTests(unittest.TestCase):
         self.assertTrue(json.loads(raw)["matches"])
 
     def test_non_streaming_run_and_history(self):
+        _, raw = self.request("/api/state")
+        original_color = json.loads(raw)["spec"]["data"]["dial"]["color"]
         status, payload = self.post("/api/agent/run", {
             "prompt": "make the dial blue",
             "mode": "autonomous",
@@ -392,7 +394,8 @@ class AgentApiTests(unittest.TestCase):
         self.assertIn("session_id", history)
 
         status, payload = self.post("/api/agent/undo", {})
-        self.assertEqual(payload["spec"]["data"]["dial"]["color"], "black")
+        self.assertEqual(payload["spec"]["data"]["dial"]["color"],
+                         original_color)
         status, payload = self.post("/api/agent/redo", {})
         self.assertEqual(payload["spec"]["data"]["dial"]["color"], "blue")
 

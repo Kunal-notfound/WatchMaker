@@ -28,9 +28,17 @@ VIEW_CLOSE_UP = "close_up"
 VIEW_MACRO = "macro"
 VIEW_SECTION = "section"
 VIEW_OTHER = "other"
+# Evidence-facing aliases.  They are deliberately *not* added to the
+# reconstruction projection table: a side, movement or custom view stays an
+# advisory diagnostic unless the user selects a typed orthographic view that the
+# deterministic projector actually understands.
+VIEW_SIDE = "side"
+VIEW_MOVEMENT = "movement"
+VIEW_CUSTOM = "custom"
 VIEW_CHOICES = (
     VIEW_FRONT, VIEW_REAR, VIEW_LEFT, VIEW_RIGHT, VIEW_TOP, VIEW_BOTTOM,
     VIEW_PERSPECTIVE, VIEW_CLOSE_UP, VIEW_MACRO, VIEW_SECTION, VIEW_OTHER,
+    VIEW_SIDE, VIEW_MOVEMENT, VIEW_CUSTOM,
 )
 
 PROJECTION_ORTHOGRAPHIC = "orthographic"

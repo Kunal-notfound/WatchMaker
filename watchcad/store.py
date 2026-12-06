@@ -222,6 +222,32 @@ class ConversationStore:
                     ON analysis_reports(session_id, kind, created_at);
                 CREATE INDEX IF NOT EXISTS analysis_reports_reference
                     ON analysis_reports(reference_id, created_at);
+                -- Reverse-engineering projects group existing evidence inside a
+                -- canonical design session.  There is exactly one project per
+                -- session so evidence and geometry never fork into a second
+                -- source of truth.
+                CREATE TABLE IF NOT EXISTS re_projects (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL DEFAULT 'Untitled reconstruction',
+                    subject_scope TEXT NOT NULL DEFAULT 'combined',
+                    stage TEXT NOT NULL DEFAULT 'project',
+                    data TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS re_projects_updated
+                    ON re_projects(updated_at);
+                -- Raw bytes stay in reference_assets; this table only records
+                -- units, transforms, hierarchy and provenance for those bytes.
+                CREATE TABLE IF NOT EXISTS re_asset_metadata (
+                    asset_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    data TEXT NOT NULL DEFAULT '{}',
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS re_asset_metadata_session
+                    ON re_asset_metadata(session_id, updated_at);
                 """
             )
             columns = {row[1] for row in
@@ -772,6 +798,32 @@ class ConversationStore:
             ).fetchone()
         return _loads(row["data"], {}) if row else None
 
+    def update_report(self, report_id: str, record: dict) -> dict | None:
+        """Replace one reviewable report while preserving its identity.
+
+        This is used for explicit review state, job progress and proposal
+        corrections.  It does not change the canonical spec or the report kind.
+        """
+        current = self.get_report(report_id)
+        if current is None:
+            return None
+        item = dict(current)
+        item.update(dict(record or {}))
+        item["id"] = report_id
+        item["session_id"] = current["session_id"]
+        item["kind"] = current["kind"]
+        item["created_at"] = current.get("created_at") or _now()
+        item["updated_at"] = _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE analysis_reports SET reference_id=?, checksum=?, "
+                "revision=?, data=? WHERE id=?",
+                (str(item.get("reference_id") or ""),
+                 str(item.get("checksum") or ""),
+                 int(item.get("revision") or 0), _json(item), report_id),
+            )
+        return self.get_report(report_id)
+
     def list_reports(self, session_id: str, *, kind: str = "",
                      reference_id: str = "") -> list[dict]:
         with self._lock:
@@ -781,6 +833,119 @@ class ConversationStore:
                 "ORDER BY created_at DESC",
                 (session_id, str(kind or ""), str(kind or ""),
                  str(reference_id or ""), str(reference_id or "")),
+            ).fetchall()
+        return [_loads(row["data"], {}) for row in rows]
+
+    # -- measurement corrections ------------------------------------------
+    def update_measurement(self, measurement_id: str, record: dict) -> dict | None:
+        """Replace one measurement's JSON record, preserving its identity."""
+        current = self.get_measurement(measurement_id)
+        if current is None:
+            return None
+        item = dict(record or {})
+        item["id"] = measurement_id
+        item["session_id"] = current["session_id"]
+        item["created_at"] = current.get("created_at") or _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE measurements SET reference_id=?, target=?, status=?, "
+                "data=? WHERE id=?",
+                (str(item.get("reference_id") or ""), str(item.get("target") or ""),
+                 str(item.get("status") or "unknown"), _json(item), measurement_id),
+            )
+        return self.get_measurement(measurement_id)
+
+    # -- reverse-engineering projects -------------------------------------
+    def create_re_project(self, record: dict) -> dict:
+        item = dict(record or {})
+        project_id = str(item.get("id") or new_id("re"))
+        stamp = _now()
+        item["id"] = project_id
+        item["created_at"] = item.get("created_at") or stamp
+        item["updated_at"] = item.get("updated_at") or stamp
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO re_projects "
+                "(id,session_id,title,subject_scope,stage,data,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (project_id, str(item.get("session_id") or ""),
+                 str(item.get("title") or "Untitled reconstruction"),
+                 str(item.get("subject_scope") or "combined"),
+                 str(item.get("stage") or "project"), _json(item),
+                 float(item["created_at"]), float(item["updated_at"])),
+            )
+        return self.get_re_project(project_id) or item
+
+    def get_re_project(self, project_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM re_projects WHERE id=?", (project_id,)
+            ).fetchone()
+        return _loads(row["data"], {}) if row else None
+
+    def get_re_project_by_session(self, session_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM re_projects WHERE session_id=?", (session_id,)
+            ).fetchone()
+        return _loads(row["data"], {}) if row else None
+
+    def list_re_projects(self, limit: int = 120) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM re_projects ORDER BY updated_at DESC LIMIT ?",
+                (max(1, min(500, int(limit or 120))),),
+            ).fetchall()
+        return [_loads(row["data"], {}) for row in rows]
+
+    def update_re_project(self, project_id: str, record: dict) -> dict | None:
+        current = self.get_re_project(project_id)
+        if current is None:
+            return None
+        item = dict(record or {})
+        item["id"] = project_id
+        item["session_id"] = current["session_id"]
+        item["created_at"] = current.get("created_at")
+        item["updated_at"] = _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "UPDATE re_projects SET title=?, subject_scope=?, stage=?, "
+                "data=?, updated_at=? WHERE id=?",
+                (str(item.get("title") or "Untitled reconstruction"),
+                 str(item.get("subject_scope") or "combined"),
+                 str(item.get("stage") or "project"), _json(item),
+                 float(item["updated_at"]), project_id),
+            )
+        return self.get_re_project(project_id)
+
+    def set_re_asset_metadata(self, session_id: str, asset_id: str,
+                              record: dict) -> dict:
+        item = dict(record or {})
+        item["asset_id"] = asset_id
+        item["session_id"] = session_id
+        stamp = _now()
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO re_asset_metadata (asset_id,session_id,data,updated_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(asset_id) DO UPDATE SET "
+                "session_id=excluded.session_id, data=excluded.data, "
+                "updated_at=excluded.updated_at",
+                (asset_id, session_id, _json(item), stamp),
+            )
+        return self.get_re_asset_metadata(asset_id) or item
+
+    def get_re_asset_metadata(self, asset_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT data FROM re_asset_metadata WHERE asset_id=?", (asset_id,)
+            ).fetchone()
+        return _loads(row["data"], {}) if row else None
+
+    def list_re_asset_metadata(self, session_id: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT data FROM re_asset_metadata WHERE session_id=? "
+                "ORDER BY updated_at DESC", (session_id,),
             ).fetchall()
         return [_loads(row["data"], {}) for row in rows]
 

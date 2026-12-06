@@ -28,19 +28,27 @@ from watchcad.verify import verify
 
 
 class StarterSpecTests(unittest.TestCase):
-    def test_catalogue_has_three_original_starters(self):
+    def test_catalogue_has_five_source_grounded_starters(self):
         catalog = starter_catalog()
         self.assertEqual([row["id"] for row in catalog], list(BUILDERS))
-        self.assertEqual(len(catalog), 3)
+        self.assertEqual(len(catalog), 5)
         defaults = [row for row in catalog if row["default"]]
         self.assertEqual(len(defaults), 1)
         self.assertEqual(defaults[0]["id"], DEFAULT_STARTER)
+        self.assertEqual(DEFAULT_STARTER, "jacob-opera-vantara")
         for row in catalog:
             self.assertTrue(row["name"])
             self.assertTrue(row["tagline"])
             self.assertTrue(row["description"])
             self.assertTrue(row["prompt"])
+            self.assertTrue(row["source_ids"])
+            self.assertTrue(row["limitations"])
             self.assertIn("diameter_mm", row["summary"])
+            self.assertIn("inferred_fields", row)
+        vantara = next(row for row in catalog if row["id"] == DEFAULT_STARTER)
+        self.assertTrue(any("calibre" in str(row.get("path") or "")
+                            for row in vantara["conflicts"]))
+        self.assertIn("case.thickness_mm", vantara["inferred_fields"])
 
     def test_every_starter_solves_builds_and_passes_its_hard_checks(self):
         for starter_id in BUILDERS:
@@ -65,14 +73,35 @@ class StarterSpecTests(unittest.TestCase):
                 self.assertTrue(scene["tree"].get("Dial"))
                 self.assertTrue(scene["tree"].get("Hands"))
 
-    def test_flagship_is_the_integrated_luxury_watch(self):
+    def test_flagship_is_the_documented_opera_vantara_study(self):
         spec = build_starter(DEFAULT_STARTER)
+        self.assertEqual(spec.get("meta.name"), "Opera Vantara Green Camo")
+        self.assertEqual(spec.get("case.diameter_mm"), 49.0)
+        self.assertEqual(spec.get("dial.color"), "green")
+        self.assertEqual(spec.get("movement.winding"), "manual")
+        self.assertEqual(spec.get("movement.power_reserve_h"), 50.0)
+        self.assertEqual(spec.get("strap.material"), "leather")
+        comps = spec.get("movement.complications") or {}
+        self.assertIn("triple-axis-tourbillon", comps)
+        self.assertIn("music-box", comps)
+        notes = str(spec.get("meta.notes") or "")
+        self.assertIn("Calibre", notes)
+        self.assertIn("not published", notes)
+        self.assertEqual(
+            spec.provenance.get("case.diameter_mm", {}).get("tag"), "sourced")
+        self.assertEqual(
+            spec.provenance.get("case.thickness_mm", {}).get("tag"), "inferred")
+        # The JCFM0F/JCFM04 conflict must not be silently resolved canonically.
+        self.assertEqual(spec.get("movement.calibre_id"), "")
+        self.assertEqual(spec.get("movement.base_calibre"), "")
+
+    def test_legacy_starters_remain_restore_aliases(self):
+        spec = build_starter("geometric-luxury")
+        self.assertEqual(spec.get("case.profile"), "faceted")
+        self.assertEqual(spec.get("case.facet_count"), 8)
         self.assertEqual(spec.get("strap.material"), "steel bracelet")
-        self.assertEqual(spec.get("dial.finish"), "guilloche")
-        self.assertEqual(spec.get("dial.index_style"), "applied batons")
-        self.assertEqual(spec.get("dial.date_window"), True)
-        self.assertEqual(spec.get("case.caseback"), "screw-down exhibition")
-        self.assertEqual(spec.get("movement.winding"), "automatic")
+        legacy_ids = {row["id"] for row in starter_catalog()}
+        self.assertNotIn("geometric-luxury", legacy_ids)
 
     def test_unknown_starter_is_loud(self):
         with self.assertRaises(KeyError):
@@ -119,8 +148,21 @@ class DesignLibraryApiTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in payload["starters"]],
                          list(BUILDERS))
         flagship = payload["starters"][0]
-        self.assertEqual(flagship["summary"]["strap"], "steel bracelet")
-        self.assertEqual(flagship["summary"]["dial_finish"], "guilloche")
+        self.assertEqual(flagship["id"], DEFAULT_STARTER)
+        self.assertEqual(flagship["summary"]["diameter_mm"], 49.0)
+        self.assertEqual(flagship["summary"]["strap"], "leather")
+        self.assertEqual(flagship["summary"]["dial_finish"], "sunburst")
+        self.assertIn("triple-axis-tourbillon",
+                      flagship["summary"]["complications"])
+        self.assertEqual([row["id"] for row in payload["benchmarks"]],
+                         ["original-w16-automaton",
+                          "original-celestial-orrery",
+                          "bugatti-chiron-tourbillon"])
+        chiron = payload["benchmarks"][-1]
+        self.assertEqual(chiron["brand"], "Bugatti")
+        self.assertFalse(chiron["default"])
+        self.assertEqual(chiron["summary"]["diameter_mm"], 55.0)
+        self.assertIn("w16-automaton", chiron["summary"]["complications"])
 
     def test_reset_accepts_a_starter_id(self):
         status, payload = self.request("/api/reset", {"starter": "geometric-luxury"},

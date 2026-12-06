@@ -238,6 +238,20 @@ COMPONENTS: dict[str, Component] = {
                  "strap interface", "lug width"),
         dimension_fields=("case.lug_to_lug_mm", "case.lug_width_mm"),
     ),
+    "custom": Component(
+        "custom", "Custom Parts", "Custom", "custom",
+        "Runtime-authored parametric parts and analytic B-rep feature solids. "
+        "Primitive records carry position, material, provenance and optional "
+        "presentation motion; feature documents support booleans, fillets, "
+        "chamfers, shells and holes and export as editable STEP.",
+        fields=("custom.parts", "custom.features"),
+        checks=("geometry.custom_parts", "geometry.brep_features",
+                "geometry.part_envelope", "geometry.mesh_integrity"),
+        parts=(),
+        aliases=("custom", "custom part", "custom parts", "authored",
+                 "authored part", "authored parts", "parametric part"),
+        dimension_fields=(),
+    ),
     "gasket": Component(
         "gasket", "Gaskets", "Case", "gasket",
         "The crystal gasket is generated from the crystal and caseback "
@@ -254,10 +268,12 @@ COMPONENTS: dict[str, Component] = {
 _ROLE_COMPONENT = {
     "case": "case", "dial": "dial", "hand": "hands", "movement": "movement",
     "complication": "complications", "crystal": "crystal", "gasket": "gasket",
+    "custom": "custom",
 }
 _GROUP_COMPONENT = {
     "case": "case", "dial": "dial", "hands": "hands", "movement": "movement",
     "complications": "complications", "crystal": "crystal", "other": "case",
+    "custom": "custom", "custom parts": "custom",
 }
 
 _PART_INDEX: dict[str, str] = {}

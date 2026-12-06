@@ -1,10 +1,11 @@
 """Honest STEP capability probe and export/re-import validation harness.
 
 Importing a CAD package is not proof that this application can emit valid STEP.
-``probe_step`` therefore reports ``available`` only after a real, minimal
-box export/re-import round trip succeeds in-process.  Failures are reported as
-unavailable with their reason; the build manifest continues to describe mesh
-formats only unless this probe validates a backend.
+``probe_step`` therefore reports external B-rep ``available`` only after a real,
+minimal box export/re-import round trip succeeds in-process.  Separately, the
+zero-dependency :mod:`watchcad.step_export` writer is always reported as a
+*faceted* STEP capability: it emits planar ``FACETED_BREP`` / ``CLOSED_SHELL``
+solids, but it is not a parametric B-rep and no external kernel validates it.
 """
 
 from __future__ import annotations
@@ -16,9 +17,9 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-KERNEL_SCHEMA_VERSION = 1
+KERNEL_SCHEMA_VERSION = 2
 CANDIDATE_BACKENDS = ("build123d", "cadquery", "OCP")
-MESH_FORMATS = ["STL", "OBJ", "glTF 2.0"]
+MESH_FORMATS = ["STL", "OBJ", "glTF 2.0", "STEP (faceted)"]
 
 
 def _finite(value: Any) -> float | None:
@@ -86,7 +87,12 @@ def cadquery_roundtrip(*, workdir: str | None = None) -> dict:
 
 
 def probe_step(*, workdir: str | None = None) -> dict:
-    """Report STEP capability after an actual export/re-import validation."""
+    """Report external B-rep and built-in faceted STEP capabilities.
+
+    ``available`` refers only to the external round trip.  The built-in
+    faceted writer is reported separately so a package may truthfully claim a
+    STEP file while still making no parametric B-rep or external-kernel claim.
+    """
     backends = []
     for name in CANDIDATE_BACKENDS:
         try:
@@ -106,7 +112,43 @@ def probe_step(*, workdir: str | None = None) -> dict:
         "reason": "cadquery is not importable; no validated STEP harness ran",
     }
     available = bool(roundtrip.get("validated"))
-    formats = list(MESH_FORMATS) + (["STEP"] if available else [])
+    brep_probe: dict = {
+        "validated": False,
+        "validated_watchcad_part": False,
+        "reason": "cadquery is not importable; no WatchCAD B-rep adapter ran",
+    }
+    if any(item["name"] == "cadquery" and item["importable"] for item in backends):
+        try:
+            from . import brep  # noqa: PLC0415 - optional heavy dependency
+            brep_probe = brep.self_test(workdir=workdir)
+        except Exception as exc:  # noqa: BLE001 - optional backend
+            brep_probe = {
+                "validated": False,
+                "validated_watchcad_part": False,
+                "reason": f"{type(exc).__name__}: {exc}",
+            }
+    build_integration = bool(
+        brep_probe.get("validated") and brep_probe.get("validated_watchcad_part"))
+    formats = list(MESH_FORMATS)
+    if available:
+        formats.append("STEP (B-rep AP214/AP242)")
+    elif build_integration:
+        formats.append("STEP")
+    builtin_faceted = {
+        "status": "available",
+        "available": True,
+        "writer": "watchcad.step_export.write_step",
+        "reader": "watchcad.step_export.read_step_summary",
+        "representation": "FACETED_BREP / CLOSED_SHELL (planar triangles)",
+        "units": "mm",
+        "parametric": False,
+        "editable": False,
+        "external_kernel_import": False,
+        "validation": ("structural re-read of WatchCAD's own export; not a "
+                       "third-party CAD kernel import"),
+        "note": ("emits one PRODUCT per named part when the build has no external "
+                 "B-rep backend; triangles are not an editable feature tree"),
+    }
     return {
         "schema_version": KERNEL_SCHEMA_VERSION,
         "kind": "kernel_capability",
@@ -115,9 +157,30 @@ def probe_step(*, workdir: str | None = None) -> dict:
         "backends": backends,
         "roundtrip": roundtrip,
         "formats": formats,
-        "build_integration": False,
-        "note": ("validated backend capability only; build.py does not emit STEP "
-                 "until a WatchCAD-specific adapter is implemented"),
-        "consequence": (None if available else
-                        "packages contain mesh formats, not STEP B-reps"),
+        # This flag means "an external B-rep adapter is integrated and
+        # validated for a real WatchCAD part", not merely "a CAD package
+        # imports" or "the faceted writer exists".
+        "build_integration": build_integration,
+        "external_build_integration": build_integration,
+        "brep": brep_probe,
+        "builtin_faceted": builtin_faceted,
+        "faceted_build_integration": True,
+        "note": ("the B-rep self-test builds a WatchCAD part from typed features "
+                 "(tube + gear + boolean pocket), exports AP214 and AP242, and "
+                 "re-imports both with OpenCascade"
+                 if build_integration else
+                 "external B-rep capability is not validated for a WatchCAD "
+                 "part; the built-in writer separately emits faceted STEP after "
+                 "a structural re-read of its own bytes"),
+        "consequence": (
+            "editable analytic B-rep STEP is available for WatchCAD parts and "
+            "was re-imported as valid solids; faceted STEP remains available as "
+            "an explicit fallback"
+            if build_integration else
+            "faceted STEP is available, but no external kernel validated a "
+            "WatchCAD part and there is no parametric B-rep/editability claim"
+            if not available else
+            "external B-rep capability is validated for a test box only; it is "
+            "not a WatchCAD part export"
+        ),
     }

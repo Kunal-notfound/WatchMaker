@@ -230,7 +230,7 @@ const source = fs.readFileSync(appPath, "utf8")
   + `\nglobalThis.__t = {
     get STATE() { return STATE; }, get SCHEMA() { return SCHEMA; },
     get CHAT() { return CHAT; }, get V() { return V; },
-    boot, setView, setExplodeValue, zoomBy, runPrompt, undoPrompt,
+    boot, resetSpec, setView, setExplodeValue, zoomBy, runPrompt, undoPrompt,
     renderChat, setField, syncFormValues, isVisible,
     setPanelClosed, restorePanels, pickAt, selectPartAt, clearPartSelection,
     approveAgent, applyVariant, undoTurn, redoTurn, toggleAgentHistory,
@@ -245,7 +245,9 @@ const source = fs.readFileSync(appPath, "utf8")
     toggleComponentLock, renderComponentTree, renderVerificationDock,
     openMovementModal, openHistoryModal, openCompareModal,
     createSnapshot, loadVersions, restoreVersion,
-    get CRITIC() { return CRITIC; },
+    get CRITIC() { return CRITIC; }, get INTEL() { return INTEL; },
+    runIntelResearch, runIntelAssembly, showIntelReports,
+    applyIntelResearch, rollbackIntelResearch,
     get AGENT() { return AGENT; }, get DESIGN() { return DESIGN; },
     get TREE() { return TREE; }, get WORKSPACE() { return WORKSPACE; },
     get MOVEMENT() { return MOVEMENT; },
@@ -552,6 +554,13 @@ const waitFor = async (fn, label, timeout = 15000) => {
   t.onGlobalKeydown(keyEvent("1"));
 
   console.log("copilot");
+  // The source-grounded Vantara boot default carries a large movement that
+  // auto-repairs a 41 mm brief to 42.9 mm.  Exercise the legacy assistant flow
+  // on the neutral blank design so the checks remain about the assistant, not
+  // about that deliberate fit constraint.
+  await t.resetSpec();
+  check(t.STATE.spec.data.case.diameter_mm === 40,
+    "new design starts from the neutral baseline");
   check(t.CHAT.messages.length >= 1, "copilot has an opening message");
   check(el("chatLog").innerHTML.includes("Design copilot") === false, "chat log does not duplicate the panel title");
   const original = t.STATE.spec.data.case.diameter_mm;
@@ -816,6 +825,46 @@ const waitFor = async (fn, label, timeout = 15000) => {
   "restore increments the version counter and clears its confirmation");
   await waitFor(() => t.renderedRevision === t.appliedRevision,
     "viewer renders the restored revision");
+
+  console.log("design intelligence");
+  el("intelQuery").value = "Opera Vantara";
+  await t.runIntelResearch();
+  check(Boolean(t.INTEL.research?.resolved?.model_id), "research resolves the named watch");
+  check(t.INTEL.research.resolved.model_id === "jacob-opera-vantara",
+    "research resolves Opera Vantara");
+  check(Boolean(t.INTEL.assembly?.hypotheses?.hypotheses?.length),
+    "assembly synthesises hidden-mechanism hypotheses");
+  check(el("intelFindings").innerHTML.includes("mechanism hypothesis"),
+    "findings disclose unconfirmed hypotheses");
+  check(el("intelFindings").innerHTML.includes("Kinematics pass"),
+    "findings report kinematic closure");
+  await t.showIntelReports();
+  check(t.INTEL.reports.some((row) => row.kind === "watch_research")
+    && t.INTEL.reports.some((row) => row.kind === "assembly_intelligence"),
+  "reports are persisted and listed by kind");
+
+  // Revert one documented field so the approval path has a real canonical op.
+  const researchedPath = "case.diameter_mm";
+  const researchedValue = 41;
+  await t.setField(researchedPath, researchedValue);
+  await t.runIntelResearch();
+  check(el("intelApply").hidden === false,
+    "apply controls only appear for documented differences");
+  el("intelApproved").checked = false;
+  await t.applyIntelResearch();
+  check(t.STATE.spec.data.case.diameter_mm === researchedValue,
+    "apply refuses to write without explicit approval");
+  el("intelApproved").checked = true;
+  el("intelNote").value = "apply the sourced diameter after review";
+  await t.applyIntelResearch();
+  check(t.STATE.spec.data.case.diameter_mm === 49,
+    "approved apply writes the sourced parameter");
+  check(Boolean(t.INTEL.commitId) && el("btnIntelRollback").hidden === false,
+    "apply exposes its exact rollback control");
+  await t.rollbackIntelResearch();
+  check(t.STATE.spec.data.case.diameter_mm === researchedValue,
+    "rollback restores the pre-apply parameter");
+  check(!t.INTEL.commitId, "rollback clears the applied commit");
 
   console.log("providers");
   const sid = t.currentSession();
