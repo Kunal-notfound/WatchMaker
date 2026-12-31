@@ -54,6 +54,24 @@ def path_value(document: dict, path: str):
     return node
 
 
+def dome_inner_z(stack: dict, x: float, y: float) -> float:
+    """Height of the spherical inner sapphire surface at a planar point."""
+    radius = float(stack.get("crystal_dome_sphere_radius_mm") or 0.0)
+    center_z = float(stack.get("crystal_dome_sphere_center_z_mm") or 0.0)
+    r = math.hypot(x, y)
+    return center_z + math.sqrt(max(0.0, radius * radius - r * r))
+
+
+def max_dome_violation(stack: dict, part, min_gap: float = 0.05) -> float:
+    """Largest amount by which a mesh vertex crosses the inner dome - gap."""
+    worst = None
+    for x, y, z in part.verts:
+        gap = dome_inner_z(stack, x, y) - z
+        if worst is None or gap < worst:
+            worst = gap
+    return 0.0 if worst is None else max(0.0, min_gap - worst)
+
+
 def scene_digest(payload: dict) -> str:
     raw = json.dumps([{
         "name": row.get("name"),
@@ -88,10 +106,13 @@ class VantaraGeometryTests(unittest.TestCase):
         # selected and written into the canonical document.
         self.assertEqual(self.spec.get("movement.calibre_id"), "")
         self.assertEqual(self.spec.get("movement.base_calibre"), "")
-        # The outside is a visual-only study: no conflicting metal is applied.
-        self.assertEqual(self.spec.get("case.material"), "unspecified")
+        # Case metal conflicts (rose gold vs white gold); we keep a visual
+        # fidelity choice but mark it visual_only, never a certificate.
+        self.assertEqual(self.spec.get("case.material"), "18k rose gold")
         self.assertEqual(
             self.spec.provenance.get("case.material", {}).get("tag"), "visual_only")
+        self.assertIn("conflict", str(self.spec.provenance.get("case.material", {}).get("note", "")).lower())
+        self.assertEqual(self.spec.get("case.caseback"), "screw-down exhibition")
         complications = self.spec.get("movement.complications") or {}
         self.assertIn("triple-axis-tourbillon", complications)
         self.assertIn("music-box", complications)
@@ -117,9 +138,10 @@ class VantaraGeometryTests(unittest.TestCase):
                          "music_box_drum", "music_box_governor"}.issubset(names))
         gear = by_name(self.scene, "barrel_wheel").meta["motion"]
         tourbillon = by_name(self.scene, "tourbillon_middle_carrier").meta["motion"]
+        layout = parts._vantara_layout(self.spec)
         self.assertAlmostEqual(gear["center_mm"][0], -6.78, places=2)
-        self.assertAlmostEqual(tourbillon["center_mm"][0], 0.0, places=2)
-        self.assertAlmostEqual(tourbillon["center_mm"][1], 0.0, places=2)
+        self.assertAlmostEqual(tourbillon["center_mm"][0], layout["tourbillon"][0], places=2)
+        self.assertAlmostEqual(tourbillon["center_mm"][1], layout["tourbillon"][1], places=2)
         self.assertNotEqual(tourbillon["axis"], [0, 0, 1])
 
         gltf = M.to_gltf(self.scene["parts"], "vantara", {"revision": 1})
@@ -140,22 +162,32 @@ class VantaraGeometryTests(unittest.TestCase):
         self.assertEqual(summary_motion["count"], len(moving))
         self.assertEqual({row["part"] for row in summary_motion["parts"]}, names)
 
-    def test_visual_layout_uses_central_tourbillon_twin_drums_and_camo(self):
+    def test_visual_layout_uses_six_oclock_tourbillon_twin_drums_and_camo(self):
         layout = parts._vantara_layout(self.spec)
-        self.assertEqual(tuple(layout["tourbillon"]), (0.0, 0.0))
+        self.assertAlmostEqual(tuple(layout["tourbillon"])[0], 0.0, places=2)
+        self.assertLess(tuple(layout["tourbillon"])[1], 0.0)
         self.assertGreater(layout["time_subdial"][1], 0.0)
         self.assertEqual(len(layout["music_boxes"]), 2)
         self.assertAlmostEqual(float(layout["music_tilt_deg"]), 20.0, places=3)
         names = {part.name for part in self.scene["parts"]}
         required = {"time_subdial", "time_subdial_ring", "music_box_drum_2",
                     "music_box_comb_2", "music_box_governor_2", "camo_dark",
-                    "camo_mid", "camo_light", "camo_bright"}
+                    "camo_mid", "camo_light", "camo_bright",
+                    "vantara_throne_base", "vantara_figurine_body",
+                    "vantara_lion_body", "vantara_tiger_body",
+                    "vantara_piano_body", "vantara_piano_tiger_body",
+                    "vantara_elephant_head", "vantara_elephant_trunk",
+                    "vantara_elephant_tusk_l", "vantara_stage_gear_upper",
+                    "vantara_stage_bridge_upper", "vantara_stage_jewel_upper",
+                    "crown_violin_body", "crown_violin_strings", "pusher",
+                    "strap_scales_green", "strap_stitching",
+                    "dial_music_drum_upper_barrel"}
         self.assertEqual(sorted(name for name in required if name not in names), [])
 
         tourbillon = by_name(self.scene, "tourbillon_outer_carrier")
         tx, ty = centre_xy(tourbillon)
-        self.assertAlmostEqual(tx, 0.0, places=2)
-        self.assertAlmostEqual(ty, 0.0, places=2)
+        self.assertAlmostEqual(tx, layout["tourbillon"][0], places=2)
+        self.assertAlmostEqual(ty, layout["tourbillon"][1], places=2)
         for index, (want_x, want_y) in enumerate(layout["music_boxes"], 1):
             drum = by_name(self.scene,
                            "music_box_drum" if index == 1 else f"music_box_drum_{index}")
@@ -175,36 +207,133 @@ class VantaraGeometryTests(unittest.TestCase):
         camo = [part for part in self.scene["parts"]
                 if part.meta.get("motif") == "green_camouflage_gemstone_motif"]
         self.assertGreaterEqual(len(camo), 3)
-        crystal_bottom = by_name(self.scene, "crystal").bounds()["min"][2]
         for part in camo:
             self.assertEqual(part.meta.get("provenance_tag"), "visual_only")
             self.assertFalse(part.meta.get("material_claim"))
-            self.assertLess(part.bounds()["max"][2], crystal_bottom - 0.3)
+            self.assertEqual(M.validate_mesh(part), [], part.name)
+            self.assertGreater(part.bounds()["size"][2], 0.15, part.name)
+            self.assertAlmostEqual(max_dome_violation(self.stack, part), 0.0,
+                                   places=4, msg=part.name)
+        case_camo = [part for part in self.scene["parts"]
+                     if part.meta.get("motif") == "green_camouflage_case_motif"]
+        self.assertGreaterEqual(len(case_camo), 2)
+        for part in case_camo:
+            self.assertEqual(part.role, "case")
         subdial = by_name(self.scene, "time_subdial")
         self.assertEqual(subdial.meta.get("provenance_tag"), "visual_only")
-        self.assertLess(subdial.bounds()["max"][2], crystal_bottom - 0.3)
+        self.assertAlmostEqual(max_dome_violation(self.stack, subdial), 0.0,
+                               places=4)
+        sculpt_names = ("vantara_throne_base", "vantara_figurine_body",
+                        "vantara_lion_body", "vantara_tiger_body",
+                        "vantara_piano_body", "vantara_piano_tiger_body")
+        display_r = parts._display_dial_radius(self.spec)
+        for name in sculpt_names:
+            part = by_name(self.scene, name)
+            self.assertIsNotNone(part, name)
+            self.assertEqual(part.role, "custom", name)
+            self.assertEqual(part.meta.get("provenance_tag"), "visual_only")
+            self.assertFalse(part.meta.get("material_claim"))
+            self.assertIsNone(part.texture, name)
+            self.assertIsNone(part.uvs, name)
+            self.assertEqual(M.validate_mesh(part), [], name)
+            self.assertEqual(part.meta["sculpt"]["method"],
+                             "reference_guided_3d_sculpt", name)
+            self.assertEqual(part.meta["sculpt"]["solid"], True, name)
+            self.assertGreater(len(part.verts), 20, name)
+            self.assertGreater(len(part.faces), 20, name)
+            self.assertGreater(part.bounds()["size"][2], 0.05, name)
+            self.assertAlmostEqual(max_dome_violation(self.stack, part), 0.0,
+                                   places=4, msg=name)
+            for x, y, _ in part.verts:
+                self.assertLessEqual(math.hypot(x, y), display_r - 0.10, name)
+
+        sculpt_parts = [part for part in self.scene["parts"]
+                        if part.meta.get("motif", "").startswith("vantara_scene_")]
+        self.assertGreaterEqual(len(sculpt_parts), 45)
+        self.assertGreaterEqual(len({part.color for part in sculpt_parts}), 12)
+        for part in sculpt_parts:
+            self.assertEqual(part.role, "custom", part.name)
+            self.assertIsNone(part.texture, part.name)
+            self.assertEqual(M.validate_mesh(part), [], part.name)
+            self.assertAlmostEqual(max_dome_violation(self.stack, part), 0.0,
+                                   places=4, msg=part.name)
+            for x, y, _ in part.verts:
+                self.assertLessEqual(math.hypot(x, y), display_r - 0.10,
+                                     part.name)
+        motif_parts = {part.meta.get("motif") for part in sculpt_parts}
+        self.assertIn("vantara_scene_elephant", motif_parts)
+        elephant_parts = [part for part in sculpt_parts
+                          if part.meta.get("motif") == "vantara_scene_elephant"]
+        self.assertGreaterEqual(len(elephant_parts), 12)
+        subdial = by_name(self.scene, "time_subdial")
+        sub_box = subdial.bounds()
+        sub_centre = ((sub_box["min"][0] + sub_box["max"][0]) / 2,
+                      (sub_box["min"][1] + sub_box["max"][1]) / 2)
+        sub_radius = (sub_box["max"][0] - sub_box["min"][0]) / 2
+        for part in elephant_parts:
+            self.assertEqual(part.meta.get("provenance_tag"), "visual_only")
+            for x, y, _ in part.verts:
+                self.assertLessEqual(
+                    math.hypot(x - sub_centre[0], y - sub_centre[1]),
+                    sub_radius + 0.02, part.name)
+        self.assertIn("vantara_scene_figurine", motif_parts)
+        self.assertIn("vantara_scene_piano", motif_parts)
+        self.assertIn("vantara_scene_piano_tiger", motif_parts)
+        self.assertIn("vantara_scene_plaque", motif_parts)
+
+        drum_names = ("dial_music_drum_upper_barrel",
+                      "dial_music_drum_lower_barrel")
+        drums = [by_name(self.scene, name) for name in drum_names]
+        self.assertEqual(len(drums), 2)
+        for suffix in ("upper", "lower"):
+            for tail in ("barrel", "pave", "caps", "bands", "hubs"):
+                name = f"dial_music_drum_{suffix}_{tail}"
+                part = by_name(self.scene, name)
+                self.assertIsNotNone(part, name)
+                self.assertEqual(part.role, "custom", name)
+                self.assertEqual(part.meta.get("provenance_tag"), "visual_only")
+                self.assertIsNone(part.texture, name)
+                self.assertEqual(M.validate_mesh(part), [], name)
+                self.assertGreater(len(part.faces), 10, name)
+                self.assertAlmostEqual(max_dome_violation(self.stack, part),
+                                       0.0, places=4, msg=name)
+                for x, y, _ in part.verts:
+                    self.assertLessEqual(math.hypot(x, y), display_r - 0.10,
+                                         name)
+        for part in drums:
+            barrel = part.bounds()
+            self.assertGreater(barrel["size"][0], 8.0)
+            self.assertGreater(barrel["size"][1], 4.5)
+            self.assertGreater(barrel["size"][2], 0.5)
 
     def test_solved_stack_and_crystal_clearance_hold_in_both_presets(self):
         expected = {
             "z_caseback_top": 1.2, "z_plate_top": 2.4, "z_movement_top": 5.8,
-            "z_complications_top": 16.9, "z_dial_bottom": 16.95,
-            "z_dial_top": 17.35, "z_hands_bottom": 17.65, "z_hands_top": 18.55,
-            "z_crystal_bottom": 18.8, "z_case_top": 20.0, "z_crown_axis": 9.0,
+            "z_complications_top": 10.3, "z_dial_bottom": 10.35,
+            "z_dial_top": 10.8, "z_hands_bottom": 11.75, "z_hands_top": 12.85,
+            "z_crystal_bottom": 18.8, "z_crystal_rim": 14.25,
+            "z_bezel_top": 14.5, "z_case_top": 20.0, "z_crown_axis": 7.65,
         }
         for path, value in expected.items():
             self.assertAlmostEqual(float(self.stack[path]), value, places=4, msg=path)
+        self.assertAlmostEqual(
+            float(self.stack["crystal_dome_height_mm"]), 5.5, places=4)
         crystal = by_name(self.scene, "crystal")
         self.assertIsNotNone(crystal)
-        crystal_bottom = crystal.bounds()["min"][2]
-        self.assertAlmostEqual(crystal_bottom, self.stack["z_crystal_bottom"], places=3)
+        self.assertAlmostEqual(crystal.bounds()["min"][2],
+                               float(self.stack["z_crystal_rim"]), places=3)
+        self.assertAlmostEqual(crystal.bounds()["max"][2],
+                               float(self.stack["z_case_top"]), places=3)
+        self.assertGreater(crystal.bounds()["size"][2], 5.0)
         for part in self.scene.get("parts", []):
-            if part.role not in ("movement", "complication", "hand", "dial"):
+            if part.role not in ("movement", "complication", "hand", "dial",
+                                 "custom"):
                 continue
             if part.name.startswith("rehaut"):
                 continue
-            self.assertLessEqual(
-                part.bounds()["max"][2], crystal_bottom - 0.05,
-                f"{part.name} protrudes through the sapphire")
+            self.assertAlmostEqual(max_dome_violation(self.stack, part), 0.0,
+                                   places=4,
+                                   msg=f"{part.name} protrudes through the sapphire")
 
         high = parts.build_scene(self.spec, "high")
         self.assertGreater(high["triangles"], self.scene["triangles"])
@@ -280,15 +409,16 @@ class VantaraGeometryTests(unittest.TestCase):
 
     def test_fit_enclosed_clamps_after_rotation_and_rejects_tall_parts(self):
         stack = {
-            "z_movement_top": 5.8, "z_dial_bottom": 16.95,
+            "z_movement_top": 5.8, "z_dial_bottom": 10.35,
             "z_crystal_bottom": 18.8,
         }
-        mesh = M.disc(2.0, 0.0, 8.0, segments=16)
+        mesh = M.disc(1.0, 0.0, 3.0, segments=16)
         mesh.rotated("x", 62)
         fitted = parts._fit_enclosed(mesh, stack, role="test")
         box = fitted.bounds()
         self.assertGreaterEqual(box["min"][2], 5.9 - 1e-3)
-        self.assertLessEqual(box["max"][2], 16.8 + 1e-3)
+        self.assertLessEqual(box["max"][2], 10.2 + 1e-3)
+        self.assertLessEqual(box["max"][2] - box["min"][2], 4.3 + 1e-3)
         self.assertEqual(fitted.meta.get("enclosure"), "under_dial_aperture")
         self.assertEqual(fitted.meta.get("role_group"), "test")
 

@@ -15,8 +15,21 @@ feature documents (`custom.features`) support primitives, extrusions,
 revolutions, gears, sweeps, springs, booleans, fillets, chamfers, shells and
 holes. `model.step` is now the B-rep assembly when the optional backend is
 present; `model.faceted.step` remains the explicitly labelled triangle fallback.
-The default Opera Vantara rebuilds 276 scene parts (148 prism, 92 revolve, 12
-gear, 24 honest `bounds`) and re-imports 276 valid solids. The My Designs gallery keeps
+The default Opera Vantara rebuilds 414 scene parts (analytic gears and
+revolved/prismatic case parts where recoverable, with honest `bounds` fallback
+for the sculpted automaton detail meshes) and re-imports the full assembly.
+Its visible figurine on a carved gold throne, pale-gold elephant-head medallion crest, camo grand
+piano with white tiger, tawny lion on a dense baguette plaque, spherical
+rose-gold tourbillon cage, exposed skeleton movement details, pavé barrels,
+camo-set white-metal lugs and fluted crown/violin crank are reference-guided
+multi-part 3-D sculpted meshes (`watchcad/vantara/`, public facade
+`vantara_models.py`): genuine volumetric geometry with multiple colours and
+materials, bevelled baguette tiles (including the subdial camo border and
+piano/plaque mosaics), lathed pavé barrels, toothed hardware, no pasted image
+sprites and no embedded reference maps. They were refined against a local-only
+bank of public web product images and video frames (official film, press stills
+and clips) that is not committed or redistributed. They are recorded as
+visual-only approximations without wordmarks. The My Designs gallery keeps
 five source-grounded starters separate from three original advanced benchmarks,
 including the independent Bugatti Chiron W16 study with four editable B-rep
 suspension springs.
@@ -107,7 +120,7 @@ does not rewrite the solver, geometry or agent pipeline.
 | Phase | What is now end-to-end |
 | --- | --- |
 | A | Component-aware editing and a deterministic five-axis critic (`components.py`, `critic.py`, `/api/component/context`, `/api/critic`, Critic tab) |
-| 1 | Parametric geometry and rendering: central material/finish library, lens/chamfer/arc/knurl primitives, detailed case/dial/hand furniture, scene validation, low/medium/high quality presets, GLB UVs and PBR extras (`materials.py`, `mesh.py`, `parts.py`, `verify.py`) |
+| 1 | Parametric geometry and rendering: central material/finish library, lens/chamfer/arc/knurl primitives, detailed case/dial/hand furniture, scene validation, low/medium/high/ultra quality presets, GLB UVs and PBR extras (`materials.py`, `mesh.py`, `parts.py`, `verify.py`) |
 | 2 | Source-backed movement database: four manufacturer-published calibres, per-field provenance, append-only corrections, migration, search/catalog/detail/propose/compatibility API and Movement tab (`movements.py`, `schema.py`, `api.py`, `web/app.js`) |
 | 3 | Real multi-objective optimisation engine: deterministic candidate field, hard constraints, mixed min/max objectives, Pareto dominance, NSGA-II non-dominated sorting, crowding distance and reproducibility metadata (`optimise.py`) |
 | 4 | Optimisation Lab: selectable scatter axes, frontier/dominated/infeasible split, candidate inspection, baseline diff, constraints, 3D preview, explicit confirm-apply, new-version apply and undo/rollback (`api.py`, `web/app.js`, `web/index.html`, `web/viewer3d.js`) |
@@ -135,7 +148,7 @@ behaviour. Nothing was inferred from the product brief alone.
 
 | Requested area | Status | Short verdict |
 | --- | --- | --- |
-| Image-to-design | ◐ | Typed evidence/calibration, deterministic features, capped vision proposals and bounded review-only reconstruction plans are delivered; no automatic LLM image→spec patch, exact identification or pixel-derived dimension is claimed |
+| Image-to-design | ◐ | Deterministic image→spec/package pipeline now measures the silhouette, case/dial/strap palette and salient dial regions, authors validated low-relief `custom.parts`, writes a canonical spec and can build/mesh/verify the package (`image_build.py`, CLI `from-image`, `/api/image-build`, Studio panel); no scale calibration, semantic identification, exact figurine likeness, logo/trade dress or hidden movement is inferred |
 | Physical-watch reverse engineering | ◐ | Nine-stage workbench groups assets, calibrations, measurements, features, bounded geometry, declared mechanics, validation and reviewed commits in one canonical session; no photogrammetry, automatic solid reconstruction from meshes, complete kinematic proof or real multi-view benchmark yet |
 | AI design critic | ✅ | Deterministic five-axis rubric with scores, evidence, findings and safe fixes (`critic.py`, `/api/critic`, Critic tab); no LLM-generated numbers |
 | Design variations with explanations | ✅ | Existing variant pipeline, deterministic rationales, preview-before-apply |
@@ -145,7 +158,7 @@ behaviour. Nothing was inferred from the product brief alone.
 | Distance / angle / clearance measurement | ✗ | No on-model measurement tools |
 | Exploded views / highlighting | ✅ | Explode 0–250 %, per-part tint, gear and layer presets |
 | Parametric geometry detail | ◐ | Case/bezel/lug/crown/crystal/caseback and dial/hand furniture are spec-driven mesh approximations; optional analytic B-rep exists for the scene and typed features, but 24 default parts fall back to bounding boxes and threads/drafts are absent |
-| PBR rendering and quality presets | ✅ | UV/PBR GLB, IBL/shadows, low/medium/high tiers, texture reuse and lazy on-demand render; no dynamic LOD |
+| PBR rendering and quality presets | ✅ | UV/PBR GLB, IBL/shadows, low/medium/high/ultra tiers, dial-art normal maps, multi-material procedural 3-D scene sculpts, optional generic embedded alpha-cutout relief textures with sRGB/MASK handling and disposal, texture reuse and lazy on-demand render; no dynamic LOD |
 | Geometry/scene validation | ✅ | Missing/disconnected parts, positions, collisions, invalid dimensions, references, generation failures and B-rep outputs; not a manufacturing release |
 | Version history / snapshots / undo / redo | ✅ | Checkpoints, labelled versions, candidate apply as a new version, undo/rollback; no full side-by-side visual comparison UI |
 | Render/engineering consistency | ◐ | One scene feeds glTF, the Three.js viewer and the canvas fallback; B-rep feature solids are triangulated from the same analytic geometry used for STEP; no pixel-equivalence test |
@@ -204,13 +217,16 @@ behaviour. Nothing was inferred from the product brief alone.
 
 ### 1.2 What is missing
 
-- **No automatic image → structured specification workflow.** The RE workbench
-  now has an extraction schema, calibrated estimates, confidence/provenance
-  fields and a review step, but vision output remains advisory: nothing becomes
-  a spec patch without an explicit bounded, approved commit.
-- **No automatic sketch/photo decomposition.** Case shape, bezel, lugs, dial
-  layout, indices, hands, colours and finish are not classified from shape;
-  declared measurements become bounded candidate field values with uncertainty.
+- **Image → structured specification is delivered, but bounded.** The
+  `image_build` pipeline measures a planar silhouette, classifies the visible
+  palette and authors abstract relief parts, then writes a canonical spec and
+  can build the full package. It still cannot infer absolute scale without a
+  calibration, identify a movement, prove a gem count, reproduce a logo or
+  decompose a scene into named figurines; those limits travel with every
+  result and the reviewer can delete any authored part.
+- **No automatic sketch/photo semantic decomposition.** Case silhouette,
+  palette and salient regions are measured; indices, hands and object identity
+  are not yet classified from shape.
 - **Delivered (was missing): image-derived design lineage.** Uploaded references
   are stored as session-scoped design evidence with source, units, transform,
   hierarchy and component scope; calibration and measurement records are shared
@@ -450,9 +466,9 @@ behaviour. Nothing was inferred from the product brief alone.
 ### 5.2 What is missing
 
 - **Full feature-history recovery.** The scene B-rep is analytic rather than a
-  recovered manufacturer feature tree: 24 of the 276 Vantara parts fall back to
-  axis-aligned bounding boxes. There is no reverse-engineered sketch/constraint
-  history from a mesh or photo.
+  recovered manufacturer feature tree: most of the 414 Vantara parts (the
+  sculpted automaton meshes) fall back to axis-aligned bounding boxes. There is
+  no reverse-engineered sketch/constraint history from a mesh or photo.
 - **Assembly mating and manufacturing features.** Booleans, fillets, chamfers,
   shells and holes exist in feature documents, but there are no assembly
   constraints, drafts, true screw threads, sheet-metal rules or CAM toolpaths.
@@ -718,8 +734,14 @@ contract are not.
   bench properties remain `needs_test`.
 - Visual approximation, mesh geometry, analytic B-rep and recovered
   manufacturer CAD are distinct. The default scene B-rep is analytic, not a
-  recovered feature history, and 24 Vantara parts fall back to bounding boxes.
-  Drafts, true screw threads, assembly mating and CAM remain absent.
+  recovered feature history, and 103 Vantara parts fall back to bounding boxes.
+  The Vantara scene sculptures (figure/throne, elephant crest, piano/tiger,
+  lion/plaque, tourbillon cage, stage details, lugs and pavé barrels) are
+  reference-guided multi-part 3-D approximations derived from local-only public
+  web reference observations, not recovered sculpture, calibrated multi-view
+  scans or certified gem settings. Brand wordmarks, trade dress and third-party
+  reference media or crops are not bundled or reproduced. Drafts, true screw
+  threads, assembly mating and CAM remain absent.
 - The optimisation field is finite and deterministic. Pareto ranking and the
   recommendation are correct for the probed candidates only; no global
   optimality, continuous search or physical validation is claimed.

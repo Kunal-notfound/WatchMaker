@@ -109,7 +109,7 @@ FINISHES: dict[str, dict] = {
                  "label": "two-tone"},
     "matte": {"roughness": 0.78, "metalness": 0.05, "texture": "grain",
               "label": "matte"},
-    "sunburst": {"roughness": 0.34, "metalness": 0.62, "texture": "radial",
+    "sunburst": {"roughness": 0.38, "metalness": 0.38, "texture": "radial",
                  "label": "sunburst"},
     "guilloche": {"roughness": 0.38, "metalness": 0.45, "texture": "guilloche",
                   "label": "guilloché"},

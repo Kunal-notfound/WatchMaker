@@ -237,6 +237,12 @@ def _derive_quartz(spec: Spec, report: list[dict]) -> None:
                    "why": "battery capacity / module current with 15% derating"})
 
 
+def _is_vantara_spec(spec: Spec) -> bool:
+    text = (str(spec.get("meta.name") or "") + " "
+            + str(spec.get("meta.source_url") or "")).lower()
+    return "vantara" in text
+
+
 def _derive_stack(spec: Spec, report: list[dict]) -> None:
     movement_h = float(spec.get("movement.height_mm") or 4.6)
     comps = compose(spec.get("movement.complications") or {})
@@ -288,6 +294,70 @@ def _derive_stack(spec: Spec, report: list[dict]) -> None:
         "z_crown_axis": crown_axis,
         "movement_to_dial_gap_mm": round(z_dial_bottom - (z_movement_top + comp_h), 2),
     }
+    if _is_vantara_spec(spec):
+        # The Opera Vantara is published as a 49 mm x 20 mm case with a high
+        # domed sapphire.  Public photographs show the metal bezel rim sitting
+        # well below the crystal apex, with the automaton tableau on a lowered
+        # stage so the sculpted figures have real height under the dome.  These
+        # elevations are inferred presentation geometry, not factory drawings.
+        dome = float(spec.get("case.crystal_dome_height_mm") or 5.5)
+        outer_apex = case_thickness
+        outer_rim = round(outer_apex - dome, 2)
+        inner_rim = round(outer_rim - 0.25, 2)
+        inner_apex = round(outer_apex - crystal_h, 2)
+        z_movement_top = back_h + movement_h
+        z_dial_bottom = round(min(10.35, outer_rim - 4.0), 2)
+        z_dial_top = round(z_dial_bottom + dial_h, 2)
+        # Leave real relief height above the tableau dial for the sculpted
+        # elephant crest on the green time medallion and the baguette tiles;
+        # the leaf hands ride above that relief while staying far below the
+        # tall dome.
+        stage_relief_mm = 0.95
+        z_hands_bottom = round(z_dial_top + stage_relief_mm, 2)
+        z_hands_top = round(z_hands_bottom + hand_h, 2)
+        z_comp_top = round(z_dial_bottom - 0.05, 2)
+        cavity_h = round(z_comp_top - z_movement_top, 2)
+        comp_h = round(max(0.5, cavity_h - 0.10), 2)
+        required = (back_h + movement_h + comp_h + dial_h + hand_h
+                    + crystal_h + gaps)
+        if crown_axis == round(case_thickness * 0.45, 2):
+            crown_axis = round((outer_rim + 0.80) / 2.0, 2)
+        # Exact cap geometry for the inner sapphire surface, used by the
+        # verifier and dome-clearance checks.  The display dial is 0.848 of
+        # the canonical dial bore and the crystal adds a 0.2 mm lip.
+        crystal_radius = round(
+            float(spec.get("dial.diameter_mm") or 44.8) / 2.0 * 0.848 + 0.2, 3)
+        inner_rise = max(0.05, inner_apex - inner_rim)
+        sphere_r = (crystal_radius ** 2 + inner_rise ** 2) / (2.0 * inner_rise)
+        sphere_center = inner_apex - sphere_r
+        stack.update({
+            "complications_mm": comp_h,
+            "required_case_thickness_mm": round(required, 2),
+            "margin_mm": round(case_thickness - required, 2),
+            "radial_margin_mm": round(case_thickness - required, 2),
+            "z_movement_top": round(z_movement_top, 2),
+            "z_complications_top": z_comp_top,
+            "z_dial_bottom": z_dial_bottom,
+            "z_dial_top": z_dial_top,
+            "z_hands_bottom": z_hands_bottom,
+            "z_hands_top": z_hands_top,
+            "z_crystal_bottom": inner_apex,
+            "z_crystal_top": round(outer_apex, 2),
+            "z_bezel_top": outer_rim,
+            "z_crystal_outer_rim": outer_rim,
+            "z_crystal_rim": inner_rim,
+            "z_crystal_inner_rim": inner_rim,
+            "crystal_dome_height_mm": round(dome, 2),
+            "crystal_radius_mm": crystal_radius,
+            "crystal_dome_sphere_radius_mm": round(sphere_r, 4),
+            "crystal_dome_sphere_center_z_mm": round(sphere_center, 4),
+            "z_crown_axis": crown_axis,
+            "movement_to_dial_gap_mm": cavity_h,
+        })
+        report.append({"field": "derived.stack", "value":
+                       f"domed crystal apex {outer_apex:.1f} mm, rim {outer_rim:.1f} mm, "
+                       f"tableau stage {z_dial_top:.2f} mm",
+                       "why": "inferred tall-dome/Opera stage split from public photographs"})
     spec.set("derived.stack", stack, tag="derived")
     report.append({"field": "derived.stack", "value": f"needs {required:.1f} mm of "
                    f"{case_thickness:.1f} mm case", "why": "sum of every layer plus clearances"})

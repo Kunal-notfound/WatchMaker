@@ -47,6 +47,11 @@ CASE = {
     # count used by the case and bezel mesh builders.
     "profile": F("enum", "round", choices=["round", "faceted"]),
     "facet_count": F("int", 8, "", min=6, max=16),
+    # Optional normalised planar silhouette for non-circular cases.  The dict
+    # shape is {"shape": "cushion"|"octagon"|..., "points": [[x, y], ...]}
+    # where max(hypot(x, y)) == 1.  Empty means a revolved round profile.  It
+    # is a presentation outline, not a licensed mould drawing.
+    "outline": F("dict", {}),
     "material": F("enum", "316L stainless steel",
                   choices=["unspecified", "316L stainless steel", "titanium",
                            "bronze", "ceramic", "carbon", "18k yellow gold",
@@ -57,7 +62,7 @@ CASE = {
     "crystal": F("enum", "sapphire", choices=["sapphire", "mineral", "acrylic"]),
     "crystal_type": F("enum", "domed", choices=["flat", "domed"]),
     "crystal_thickness_mm": F("num", 1.2, "mm", min=0.6, max=3.0),
-    "crystal_dome_height_mm": F("num", 1.1, "mm", min=0.2, max=2.5),
+    "crystal_dome_height_mm": F("num", 1.1, "mm", min=0.2, max=9.0),
     "caseback": F("enum", "screw-down", choices=["screw-down", "snap", "screw-down exhibition"]),
     "crown": F("enum", "push", choices=["push", "screw-down"]),
     "crown_guards": F("bool", False),
@@ -99,7 +104,7 @@ HANDS = {
     "minute_length_mm": F("num", 27.0, "mm", min=12, max=32),
     "second_length_mm": F("num", 27.5, "mm", min=12, max=32),
     "thickness_mm": F("num", 0.25, "mm", min=0.1, max=0.6),
-    "material": F("enum", "polished steel", choices=["polished steel", "gold", "blued steel", "lume-filled"]),
+    "material": F("enum", "polished steel", choices=["polished steel", "gold", "blued steel", "lume-filled", "white lacquer"]),
     "lume": F("bool", True),
     "stack_height_mm": F("num", 0.9, "mm", min=0.4, max=2.0),
 }

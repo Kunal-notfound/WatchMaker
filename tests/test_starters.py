@@ -73,6 +73,38 @@ class StarterSpecTests(unittest.TestCase):
                 self.assertTrue(scene["tree"].get("Dial"))
                 self.assertTrue(scene["tree"].get("Hands"))
 
+    def test_speedmaster_lugs_are_authored_loft_solids(self):
+        """The Moonwatch's lugs and spring bars are canonical B-rep features.
+
+        The mesh kernel only has swept presentation lugs, so the Speedmaster
+        authors four lofted lug solids from the published 42/47.5/20 mm
+        envelope.  That authored set must replace -- not duplicate -- the mesh
+        lugs, and it must stay inside the published lug-to-lug span.
+        """
+        spec = build_starter("omega-speedmaster-31030425001001")
+        features = spec.get("custom.features") or {}
+        lug = features.get("lug") or {}
+        self.assertEqual(lug.get("kind"), "loft")
+        self.assertGreaterEqual(len(lug["parameters"]["sections"]), 4)
+        self.assertEqual(sum(key.startswith("spring_bar") for key in features), 2)
+
+        solved, _ = solve(spec)
+        scene = build_scene(solved, "low")
+        names = [part.name for part in scene["parts"]]
+        lugs = [part for part in scene["parts"]
+                if part.name == "lug" or part.name.startswith("lug_")]
+        self.assertEqual(len(lugs), 4)
+        self.assertEqual(len({part.name for part in lugs}), 4)
+        self.assertNotIn("lug_root", names,
+                         "authored lugs must replace the mesh lugs")
+        self.assertEqual(
+            sum(name.startswith("spring_bar") for name in names), 2)
+        half = float(solved.get("case.lug_to_lug_mm")) / 2 + 0.01
+        for part in lugs:
+            box = part.bounds()
+            self.assertLessEqual(abs(box["min"][1]), half, part.name)
+            self.assertLessEqual(abs(box["max"][1]), half, part.name)
+
     def test_flagship_is_the_documented_opera_vantara_study(self):
         spec = build_starter(DEFAULT_STARTER)
         self.assertEqual(spec.get("meta.name"), "Opera Vantara Green Camo")

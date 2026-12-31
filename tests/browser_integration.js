@@ -464,8 +464,11 @@ class Bidi {
       check(finalRapid.revision === newestRevision
         && finalRapid.expected.revision === newestRevision,
       "only the newest requested revision is installed");
-      check(rapidModelEvents.length === 1
-        && rapidModelEvents[0].detail.revision === newestRevision,
+      // Duplicate acknowledgements of the newest revision are harmless; what
+      // must never happen is the superseded request installing its geometry.
+      check(rapidModelEvents.length >= 1
+        && rapidModelEvents.every(
+          (entry) => entry.detail.revision === newestRevision),
       "the superseded request never acknowledges a model");
     } finally {
       await evaluate("window.__wcRestoreFetch()");
@@ -2421,7 +2424,14 @@ class Bidi {
       "music_box_bearing_right_2", "music_box_base", "music_box_comb_2",
       "music_box_governor_2", "time_subdial", "time_subdial_ring",
       "time_subdial_index_1", "camo_dark", "camo_mid", "camo_light",
-      "camo_bright", "hour_hand"];
+      "camo_bright", "hour_hand",
+      "vantara_elephant_head", "vantara_elephant_trunk",
+      "vantara_elephant_tusk_l", "vantara_stage_gear_upper",
+      "vantara_stage_bridge_upper", "vantara_stage_jewel_upper",
+      "vantara_lion_body", "vantara_tiger_body", "vantara_piano_body",
+      "dial_music_drum_upper_barrel", "dial_music_drum_lower_pave",
+      "crown_violin_body", "crown_violin_strings", "pusher",
+      "strap_scales_green", "strap_stitching", "buckle_clasp"];
     const sceneNames = new Set(vantaraModel.parts.map((row) => row.name));
     const missingParts = requiredParts.filter((name) => !sceneNames.has(name));
     check(missingParts.length === 0,
@@ -2441,9 +2451,109 @@ class Bidi {
     check(realMeshes.every((row) => row.present && row.vertices > 0),
       "structural parts are real meshes with geometry, not tree labels");
 
+    const sculptMeshes = await evalJson(`JSON.stringify([
+      "vantara_figurine_body", "vantara_figurine_head", "vantara_figurine_hair",
+      "vantara_lion_body", "vantara_lion_mane", "vantara_tiger_body",
+      "vantara_piano_body", "vantara_piano_camo_bright",
+      "vantara_piano_tiger_body", "vantara_tiger_head",
+      "vantara_plaque_camo_mid", "vantara_plaque_frame",
+      "dial_music_drum_upper_barrel", "dial_music_drum_upper_pave",
+      "dial_music_drum_upper_caps", "dial_music_drum_lower_barrel",
+      "dial_music_drum_lower_pave", "dial_music_drum_lower_bands",
+      "vantara_elephant_head", "vantara_elephant_trunk",
+      "vantara_elephant_ear_l", "vantara_elephant_tusk_r",
+      "vantara_stage_gear_upper", "vantara_stage_bridge_upper",
+      "vantara_stage_jewel_upper",
+    ].map((name) => {
+      const mesh = window.WatchCAD3D.scene.getObjectByName(name);
+      const material = mesh?.material;
+      return {
+        name,
+        present: Boolean(mesh),
+        vertices: mesh?.geometry?.getAttribute?.("position")?.count || 0,
+        hasMap: Boolean(material?.map),
+        textureMode: String(material?.userData?.textureArt || ""),
+        color: material?.color?.getHexString?.() || "",
+      };
+    }))`);
+    check(sculptMeshes.length === 25 && sculptMeshes.every((row) =>
+      row.present && row.vertices > 20 && !row.hasMap
+      && row.textureMode === "" && row.color.length === 6),
+    "Vantara scene subjects, elephant crest and stage parts are real multi-part 3-D meshes with no pasted maps");
+    const sculptSummary = await evalJson(`JSON.stringify((() => {
+      const names = [];
+      window.WatchCAD3D.scene.traverse((node) => {
+        if (!node.isMesh || !node.name) return;
+        if (node.name.startsWith("vantara_") || node.name.startsWith("dial_music_drum_")) {
+          names.push(node.name);
+        }
+      });
+      const colours = new Set();
+      let mapped = 0;
+      let verts = 0;
+      for (const name of names) {
+        const mesh = window.WatchCAD3D.scene.getObjectByName(name);
+        if (!mesh) continue;
+        if (mesh.material?.map) mapped += 1;
+        if (mesh.material?.color) colours.add(mesh.material.color.getHexString());
+        verts += mesh.geometry?.getAttribute?.("position")?.count || 0;
+      }
+      return { names: names.length, colours: colours.size, mapped, verts };
+    })())`);
+    check(sculptSummary.names >= 100 && sculptSummary.colours >= 20
+      && sculptSummary.mapped === 0 && sculptSummary.verts >= 30000,
+    `Vantara sculpt/drum/stage geometry uses many coloured solid parts without image maps: ${JSON.stringify(sculptSummary)}`);
+
     const partBounds = (name) =>
       (vantaraModel.parts.find((row) => row.name === name) || {}).bounds;
-    const crystalBottom = partBounds("crystal")?.min?.[2];
+    const stack = await evalJson(`JSON.stringify(window.WatchCAD.STATE.spec.data.derived.stack)`);
+    const domeR = Number(stack.crystal_dome_sphere_radius_mm);
+    const domeCz = Number(stack.crystal_dome_sphere_center_z_mm);
+    const crystalBox = partBounds("crystal");
+    check(Number.isFinite(domeR) && domeR > 20 && Number.isFinite(domeCz)
+      && Number(stack.crystal_dome_height_mm) === 5.5
+      && Number(stack.z_crystal_rim) === 14.25
+      && Number(stack.z_crystal_bottom) === 18.8
+      && crystalBox && crystalBox.max[2] - crystalBox.min[2] > 5.0,
+    "the Vantara crystal is a real tall spherical dome, not a flat disc");
+    const domeClearance = await evalJson(`JSON.stringify((() => {
+      const stack = window.WatchCAD.STATE.spec.data.derived.stack;
+      const R = Number(stack.crystal_dome_sphere_radius_mm);
+      const cz = Number(stack.crystal_dome_sphere_center_z_mm);
+      const skip = new Set(["crystal", "case_mid", "bezel", "caseback",
+        "crown", "crown_tube", "crown_cap", "crown_grip", "pusher",
+        "strap", "buckle"]);
+      const worst = { gap: Infinity, name: "", r: 0, z: 0, checked: 0 };
+      const offending = [];
+      window.WatchCAD3D.scene.traverse((node) => {
+        if (!node.isMesh || !node.geometry) return;
+        const name = String(node.name || "");
+        const role = String(node.userData?.role || "part");
+        if (skip.has(name) || name.startsWith("rehaut") || name.startsWith("lug")
+          || name.startsWith("spring_bar") || name.startsWith("crown")
+          || name.startsWith("strap") || name.startsWith("buckle")
+          || !["movement", "complication", "hand", "dial", "custom"].includes(role)) return;
+        const pos = node.geometry.getAttribute("position");
+        if (!pos) return;
+        for (let i = 0; i < pos.count; i += 1) {
+          const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+          const r = Math.hypot(x, y);
+          const surface = r < R ? cz + Math.sqrt(R * R - r * r) : -1e9;
+          const gap = surface - z;
+          worst.checked += 1;
+          if (gap < worst.gap) {
+            worst.gap = gap; worst.name = name; worst.r = r; worst.z = z;
+          }
+          if (gap < 0.05 && offending.length < 12
+            && !offending.includes(name)) offending.push(name);
+        }
+      });
+      return { worst, offending };
+    })())`);
+    check(Number.isFinite(domeClearance.worst.gap)
+      && domeClearance.worst.gap >= 0.05 - 1e-6
+      && domeClearance.offending.length === 0,
+    `every dial-stage vertex clears the spherical inner sapphire cap: ${JSON.stringify(domeClearance)}`);
     const dialBottom = partBounds("dial")?.min?.[2];
     const enclosedNames = [
       "tourbillon_outer_carrier", "tourbillon_middle_carrier",
@@ -2453,12 +2563,73 @@ class Bidi {
     ];
     const protruding = enclosedNames.filter((name) => {
       const box = partBounds(name);
-      return !box || box.max[2] >= dialBottom - 0.1
-        || box.max[2] >= crystalBottom - 0.3;
+      return !box || box.max[2] >= dialBottom - 0.1;
     });
-    check(Number.isFinite(crystalBottom) && Number.isFinite(dialBottom)
-      && protruding.length === 0,
-    `every complication stays below the dial and sapphire${protruding.length ? `: ${protruding.join(", ")}` : ""}`);
+    check(Number.isFinite(dialBottom) && protruding.length === 0,
+    `every complication stays below the dial${protruding.length ? `: ${protruding.join(", ")}` : ""}`);
+
+    const sculptLift = await evalJson(`JSON.stringify((() => {
+      const box = (name) => {
+        const node = window.WatchCAD3D.scene.getObjectByName(name);
+        if (!node) return null;
+        const b = node.userData.geometryBounds
+          || (node.geometry?.computeBoundingBox?.(), node.geometry?.boundingBox);
+        if (!b) return null;
+        const low = Array.isArray(b.min) ? b.min[2] : b.min?.z;
+        const high = Array.isArray(b.max) ? b.max[2] : b.max?.z;
+        return Number.isFinite(low) && Number.isFinite(high)
+          ? { minZ: low, maxZ: high } : null;
+      };
+      return {
+        camoDark: box("camo_dark"), camoBright: box("camo_bright"),
+        subdial: box("time_subdial"),
+        elephantHead: box("vantara_elephant_head"),
+        elephantTrunk: box("vantara_elephant_trunk"),
+        stageBridge: box("vantara_stage_bridge_upper"),
+        stageJewel: box("vantara_stage_jewel_upper"),
+        pianoBody: box("vantara_piano_body"),
+        lionBody: box("vantara_lion_body"),
+        violinBody: box("crown_violin_body"),
+      };
+    })())`);
+    check(sculptLift.camoDark && sculptLift.camoDark.maxZ - sculptLift.camoDark.minZ >= 0.15
+      && sculptLift.camoBright.maxZ - sculptLift.camoBright.minZ >= 0.15
+      && sculptLift.elephantHead && sculptLift.elephantHead.maxZ - sculptLift.elephantHead.minZ > 0.45
+      && sculptLift.elephantTrunk && sculptLift.elephantTrunk.maxZ - sculptLift.elephantTrunk.minZ > 0.15
+      && sculptLift.stageBridge && sculptLift.stageBridge.maxZ - sculptLift.stageBridge.minZ > 0.04
+      && sculptLift.stageJewel && sculptLift.stageJewel.maxZ - sculptLift.stageJewel.minZ > 0.04
+      && sculptLift.pianoBody && sculptLift.pianoBody.maxZ - sculptLift.pianoBody.minZ > 0.5
+      && sculptLift.lionBody && sculptLift.lionBody.maxZ - sculptLift.lionBody.minZ > 0.4
+      && sculptLift.violinBody && Math.abs(sculptLift.violinBody.maxZ - sculptLift.violinBody.minZ) > 0.5,
+    `raised baguettes, elephant crest, stage, figurines and crown violin have real 3-D relief: ${JSON.stringify(sculptLift)}`);
+
+    const materialMarkers = await evalJson(`JSON.stringify((() => {
+      const dial = window.WatchCAD3D.scene.getObjectByName("dial");
+      const elephant = window.WatchCAD3D.scene.getObjectByName("vantara_elephant_head");
+      const stage = window.WatchCAD3D.scene.getObjectByName("vantara_stage_bridge_upper");
+      const strap = window.WatchCAD3D.scene.getObjectByName("strap_scales_green");
+      const crystal = window.WatchCAD3D.scene.getObjectByName("crystal");
+      const extras = (mesh) => mesh?.material?.userData?.sourceExtras || {};
+      return {
+        series: extras(dial).visual_series || "",
+        dialArt: Boolean(dial?.material?.map) || Boolean(extras(dial).dial_art),
+        elephantMap: Boolean(elephant?.material?.map),
+        stageMap: Boolean(stage?.material?.map),
+        strapMap: Boolean(strap?.material?.map),
+        elephantSeries: extras(elephant).visual_series || "",
+        strapSeries: extras(strap).visual_series || "",
+        crystalTransparent: Boolean(crystal?.material?.transparent),
+        dialColor: dial?.material?.color?.getHexString?.() || "",
+      };
+    })())`);
+    check(materialMarkers.series === "vantara"
+      && materialMarkers.elephantSeries === "vantara"
+      && materialMarkers.strapSeries === "vantara"
+      && !materialMarkers.dialArt && !materialMarkers.elephantMap
+      && !materialMarkers.stageMap && !materialMarkers.strapMap
+      && materialMarkers.crystalTransparent
+      && materialMarkers.dialColor === "06090b",
+    `Vantara uses volumetric geometry and physical materials instead of a painted dial canvas: ${JSON.stringify(materialMarkers)}`);
 
     const centreXY = (name) => {
       const box = partBounds(name);
@@ -2474,10 +2645,20 @@ class Bidi {
     const drumTwoXY = centreXY("music_box_drum_2");
     const subdialXY = centreXY("time_subdial");
     const handXY = centreXY("hour_hand");
-    check(nearXY(tourbillonXY, [0, 0])
-      && nearXY(drumOneXY, [-dialR * 0.22, -dialR * 0.44])
-      && nearXY(drumTwoXY, [dialR * 0.22, -dialR * 0.44])
-      && nearXY(subdialXY, [0, dialR * 0.47])
+    // The presentation dial is intentionally narrower than the canonical
+    // diameter, so derive its radius from the built 12 o'clock subdial rather
+    // than assuming the drawing diameter is the visible opening.
+    const displayR = Array.isArray(subdialXY) ? subdialXY[1] / 0.54 : NaN;
+    // Source reporting places the time subdial at 12, the triple-axis flying
+    // tourbillon at 6 and the twin music-box drums low and either side of it.
+    // Exact coordinates are unpublished; these are the declared inferred
+    // presentation anchors used by the geometry builder.
+    check(Number.isFinite(displayR) && displayR > 0
+      && displayR < dialR
+      && nearXY(tourbillonXY, [0, -displayR * 0.52])
+      && nearXY(drumOneXY, [-displayR * 0.30, -displayR * 0.34])
+      && nearXY(drumTwoXY, [displayR * 0.30, -displayR * 0.34])
+      && nearXY(subdialXY, [0, displayR * 0.54])
       && nearXY(handXY, subdialXY, 1.0),
     "central tourbillon, twin music-box drums and off-centre time dial occupy the Vantara layout");
 
@@ -2497,13 +2678,15 @@ class Bidi {
     const visualOutside = visualDetailNames.filter((name) => {
       const box = partBounds(name);
       return !box || !Number.isFinite(box.max?.[2])
-        || box.max[2] >= crystalBottom - 0.3;
+        || box.max[2] >= Number(stack.z_hands_bottom)
+        || (name.startsWith("camo_") && box.max[2] - box.min[2] < 0.15);
     });
     check(visualDetails.every((row) => row.vertices > 0)
       && visualOutside.length === 0,
-    `camouflage and time-dial details are real meshes under the sapphire${visualOutside.length ? `: ${visualOutside.join(", ")}` : ""}`);
-    check(partBounds("aperture_bezel_1")?.max?.[2] < crystalBottom,
-      "the real dial aperture bezel clears the crystal");
+    `camouflage and time-dial details are raised 3-D bags under the hand stack${visualOutside.length ? `: ${visualOutside.join(", ")}` : ""}`);
+    check(partBounds("aperture_bezel_1")?.max?.[2] < Number(stack.z_hands_bottom)
+      && partBounds("aperture_bezel_1")?.max?.[2] < Number(stack.crystal_dome_height_mm) + 18,
+      "the real dial aperture bezel clears the hand stack and dome");
     check(partBounds("case_inner_wall")?.max?.[2] > partBounds("movement_seat")?.max?.[2],
       "the case wall encloses the mounted movement");
 

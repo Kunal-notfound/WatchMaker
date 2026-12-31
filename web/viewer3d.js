@@ -22,9 +22,17 @@ function stored(key, fallback) {
 }
 
 const QUALITY = {
-  low: { pixelRatio: 1.0, shadows: false, shadowMap: 512, texture: 0, env: 0.85, exposure: 1.0 },
-  medium: { pixelRatio: 1.35, shadows: true, shadowMap: 1024, texture: 256, env: 1.0, exposure: 1.03 },
-  high: { pixelRatio: 1.9, shadows: true, shadowMap: 2048, texture: 512, env: 1.15, exposure: 1.06 },
+  low: { pixelRatio: 1.0, shadows: false, shadowMap: 512, texture: 0,
+    dialTexture: 512, normal: false, env: 0.85, exposure: 1.0 },
+  medium: { pixelRatio: 1.35, shadows: true, shadowMap: 1024, texture: 256,
+    dialTexture: 768, normal: true, env: 1.0, exposure: 1.03 },
+  high: { pixelRatio: 1.9, shadows: true, shadowMap: 2048, texture: 512,
+    dialTexture: 1024, normal: true, env: 1.15, exposure: 1.06 },
+  // Photo preset: 2K dial/bezel prints, 1K finish bump, a 4K shadow map and a
+  // denser mesh (the server tessellates B-rep features at 0.03 mm).  It is
+  // deliberately opt-in: software WebGL can be slow at this resolution.
+  ultra: { pixelRatio: 2.2, shadows: true, shadowMap: 4096, texture: 1024,
+    dialTexture: 2048, normal: true, env: 1.28, exposure: 1.02 },
 };
 
 const BACKGROUNDS = {
@@ -58,6 +66,11 @@ function envIntensity(role) {
   return base * scale;
 }
 
+function qualityExposure() {
+  const base = Number(QUALITY[S.quality]?.exposure ?? 1);
+  return S.watchArt === "vantara" ? base * 1.12 : base;
+}
+
 const S = {
   renderer: null,
   scene: null,
@@ -70,6 +83,7 @@ const S = {
   orthoHalfHeight: 30,
   wireframe: false,
   root: null,
+  watchArt: "",
   env: null,
   loader: new GLTFLoader(),
   parts: [],
@@ -224,6 +238,13 @@ function init() {
 
   const fill = new THREE.HemisphereLight(0xeaf2ff, 0x59616b, 0.9);
   scene.add(fill);
+
+  // A soft fill from below the watch, so the caseback side is lit when the
+  // viewer is turned over to inspect the wheel train.  Without it the exposed
+  // movement reads as a dark silhouette under the dial-side key light.
+  const casebackFill = new THREE.DirectionalLight(0xfff0d8, 1.7);
+  casebackFill.position.set(-35, 45, -95);
+  scene.add(casebackFill);
 
   const pmrem = new THREE.PMREMGenerator(renderer);
   pmrem.compileEquirectangularShader();
@@ -613,7 +634,7 @@ function placeCamera(name, apply) {
   else if (key === "top") { az = Math.PI; el = 0.001; }
   else if (key === "bottom") { az = 0; el = 0.001; }
   else if (key === "crown") { az = Math.PI / 2; el = 0.12; dist *= 0.92; }
-  else if (key === "gears") { az = -0.9; el = 1.02; }
+  else if (key === "gears") { az = -0.9; el = -1.02; dist *= 0.58; }
   else if (key === "layers") { az = 0.05; el = 0.16; dist *= 1.06; }
   // Visibility and explode are driven by the app's separate events so the
   // Three.js view stays in lockstep with the 2D fallback.
@@ -978,13 +999,25 @@ function prepareModel(gltf) {
   const motionParts = [];
   const box = new THREE.Box3();
   root.updateMatrixWorld(true);
+  let watchArt = "";
+  root.traverse((child) => {
+    if (!child.isMesh) return;
+    const mats = Array.isArray(child.material) ? child.material : [child.material];
+    for (const mats_item of mats) {
+      const series = String(mats_item?.userData?.visual_series || "");
+      const art = String(mats_item?.userData?.dial_art || "");
+      if (series === "vantara" || art === "vantara") watchArt = "vantara";
+      else if (art && !watchArt) watchArt = art;
+    }
+  });
+  const vantara = watchArt === "vantara";
   try {
     root.traverse((child) => {
       if (!child.isMesh) return;
       const role = child.userData?.role || child.parent?.userData?.role || "part";
       const sourceMaterials = Array.isArray(child.material)
         ? child.material : [child.material];
-      const material = makeMaterial(child.material, role);
+      const material = makeMaterial(child.material, role, vantara);
       child.material = material;
       for (const source of sourceMaterials) {
         if (source && source !== material) source.dispose?.();
@@ -1022,7 +1055,7 @@ function prepareModel(gltf) {
         ? pivot.clone()
         : partBox.getCenter(new THREE.Vector3()).sub(root.position);
     }
-    return { root, parts, motionParts, bounds: box.clone(), radius };
+    return { root, parts, motionParts, bounds: box.clone(), radius, watchArt };
   } catch (error) {
     disposeObject(root);
     throw error;
@@ -1037,6 +1070,8 @@ function install(model) {
     S.root = null;
   }
   S.root = model.root;
+  S.watchArt = model.watchArt || "";
+  if (S.renderer) S.renderer.toneMappingExposure = qualityExposure();
   S.parts = model.parts;
   S.motion.parts = model.motionParts || [];
   S.motion.count = S.motion.parts.length;
@@ -1106,47 +1141,208 @@ function modelSnapshot() {
   };
 }
 
-function makeMaterial(source, role) {
+function makeMaterial(source, role, isVantara = false) {
   const extras = source?.userData || {};
   const base = source?.color?.clone?.() || new THREE.Color(0xb9c2cc);
+  const sourceMap = source?.map || null;
+  const textured = Boolean(sourceMap);
+  const vantara = Boolean(isVantara || extras.visual_series === "vantara"
+    || extras.dial_art === "vantara");
+  const materialKey = String(extras.material_key || "");
   const metalness = Number.isFinite(source?.metalness) ? source.metalness
     : ["case", "hand", "part", "movement", "complication"].includes(role) ? 0.88 : 0.28;
-  const roughness = Number.isFinite(source?.roughness) ? source.roughness
+  const darkDial = role === "dial"
+    && (0.2126 * base.r + 0.7152 * base.g + 0.0722 * base.b) < 0.08;
+  let effectiveMetalness = darkDial ? Math.min(metalness, 0.20) : metalness;
+  let roughness = Number.isFinite(source?.roughness) ? source.roughness
     : role === "dial" ? 0.52 : 0.28;
+  let envScale = 1.0;
+  const finishName = String(extras.finish || "");
+  if (vantara) {
+    if (role === "case" && materialKey === "dial") {
+      // Gem-set bezel mosaic: coloured enamel/gems, not a dark metal mirror.
+      if (finishName === "matte") {
+        effectiveMetalness = 0.04;
+        roughness = 0.62;
+        envScale = 0.85;
+      } else {
+        effectiveMetalness = 0.16;
+        roughness = 0.20;
+        envScale = 1.25;
+      }
+    } else if (role === "case" && materialKey === "steel") {
+      // White-gold case, bezel, lugs and rails need to read bright rather
+      // than muddy grey under the studio environment.
+      base.lerp(new THREE.Color(0xffffff), 0.55);
+      effectiveMetalness = Math.min(effectiveMetalness, 0.72);
+      roughness = Math.min(roughness, 0.18);
+      envScale = 1.70;
+    } else if (role === "case" && materialKey === "rose_gold") {
+      base.lerp(new THREE.Color(0xffe0d2), 0.20);
+      effectiveMetalness = Math.min(effectiveMetalness, 0.78);
+      roughness = Math.min(roughness, 0.18);
+      envScale = 1.65;
+    } else if (role === "dial" && materialKey === "dial") {
+      if (extras.dial_art) {
+        envScale = 1.20;
+      } else {
+        // Green guilloché, enamel and gem mosaics: glossy dielectric rather
+        // than the metal mirror the "polished" finish would otherwise give.
+        effectiveMetalness = darkDial ? 0.08 : 0.10;
+        roughness = Math.min(roughness, 0.28);
+        envScale = 1.02;
+      }
+    } else if (role === "hand" && materialKey === "dial") {
+      // Emerald lacquered leaf hands.
+      effectiveMetalness = 0.10;
+      roughness = 0.20;
+      envScale = 1.10;
+    } else if (materialKey === "gold" || materialKey === "rose_gold") {
+      if (materialKey === "gold") {
+        base.lerp(new THREE.Color(0xffdf8a), 0.24);
+      } else {
+        base.lerp(new THREE.Color(0xffcdb8), 0.20);
+      }
+      effectiveMetalness = Math.min(effectiveMetalness, 0.80);
+      roughness = Math.min(roughness, 0.22);
+      envScale = 1.55;
+    } else if (role === "custom" && materialKey === "steel") {
+      base.lerp(new THREE.Color(0xffffff), 0.20);
+      effectiveMetalness = Math.min(effectiveMetalness, 0.82);
+      roughness = Math.min(roughness, 0.18);
+      envScale = 1.50;
+    } else if (role === "custom") {
+      // Painted miniature figurines, enamel fields and tiger fur are diffuse
+      // lacquer, not chrome.
+      effectiveMetalness = 0.05;
+      roughness = Math.min(Math.max(roughness, 0.20), 0.34);
+      envScale = 1.05;
+    } else if (role === "complication") {
+      envScale = 1.35;
+    } else if (role === "strap") {
+      // The alligator strap is leather, not satin metal.
+      base.multiplyScalar(0.76);
+      effectiveMetalness = 0.0;
+      roughness = 0.42;
+      envScale = 0.85;
+    } else if (role === "movement") {
+      envScale = 1.15;
+    }
+  }
+  if (textured) {
+    // Reference relief sprites carry their own photographic palette.  Treat
+    // them as painted matte dielectrics and skip the generic custom/miniature
+    // material preset, which would otherwise wash out the embedded image.
+    effectiveMetalness = 0.04;
+    roughness = 0.42;
+    envScale = 1.0;
+  }
   const opacity = Number.isFinite(source?.opacity) ? source.opacity : 1.0;
   const transmission = Number(extras.transmission || 0);
 
-  if (role === "crystal" || transmission > 0) {
-    return new THREE.MeshPhysicalMaterial({
+  // Glass is rendered as a thin clear alpha-blended shell.  THREE's
+  // transmission path samples a screen-space buffer and, on software WebGL in
+  // particular, turns a 0.46-opacity sapphire into an opaque milky lens that
+  // hides the dial.  Alpha blending keeps the dial crisp while preserving a
+  // glassy sheen from the clearcoat and environment map.
+  if (role === "crystal" || transmission > 0.5) {
+    const glass = new THREE.MeshPhysicalMaterial({
       color: base,
       metalness: 0.0,
-      roughness: Math.min(0.18, roughness || 0.045),
-      transmission: Math.max(0.55, transmission || 0.72),
-      thickness: 0.7,
+      roughness: Math.min(0.12, roughness || 0.045),
+      transmission: 0.0,
       ior: Number(extras.ior || 1.52),
       transparent: true,
-      opacity: Math.min(0.8, opacity || 0.46),
-      clearcoat: Number(extras.clearcoat || 1),
+      // Alpha blending a light sapphire over a black dial at the backend's
+      // nominal opacity reads as a grey fog.  Keep the shell almost invisible
+      // so the dial colour survives, and let the clearcoat/env map supply the
+      // glassy highlight instead.
+      opacity: Math.max(0.015, Math.min(0.045,
+        (Number.isFinite(opacity) ? opacity : 0.46) * 0.06)),
+      clearcoat: Math.min(0.35, Number(extras.clearcoat || 0.35)),
       clearcoatRoughness: 0.03,
       side: THREE.DoubleSide,
       depthWrite: false,
-      envMapIntensity: envIntensity(role),
+      envMapIntensity: envIntensity(role) * 0.45,
+      blending: THREE.NormalBlending,
     });
+    glass.userData.sourceExtras = extras;
+    return glass;
   }
 
   const material = new THREE.MeshStandardMaterial({
     color: base,
-    metalness: Math.min(1, Math.max(0, metalness)),
+    metalness: Math.min(1, Math.max(0, effectiveMetalness)),
     roughness: Math.min(1, Math.max(0.02, roughness)),
     opacity: Math.min(1, Math.max(0.05, opacity)),
     transparent: opacity < 0.999,
-    envMapIntensity: envIntensity(role),
+    envMapIntensity: envIntensity(role) * envScale,
   });
+
+  // Embedded reference relief maps (glTF baseColorTexture + alphaMode MASK).
+  // They arrive already decoded by GLTFLoader; retain the shared Texture and
+  // dispose it explicitly with the model instead of dropping it here.
+  if (sourceMap) {
+    if (THREE.SRGBColorSpace !== undefined) sourceMap.colorSpace = THREE.SRGBColorSpace;
+    material.map = sourceMap;
+    // Keep a light tint of the canonical part/dial colour so live colour
+    // edits still reach the textured relief, while the packed reference
+    // palette remains clearly visible.
+    material.color.copy(base).lerp(new THREE.Color(0xffffff), 0.92);
+    const alphaMode = String(extras.texture_mode || extras.alpha_mode || "MASK").toUpperCase();
+    if (alphaMode === "MASK") {
+      const cutoff = Number(extras.alpha_cutoff);
+      material.transparent = false;
+      material.depthWrite = true;
+      material.alphaTest = Number.isFinite(cutoff) ? cutoff
+        : (Number.isFinite(Number(source?.alphaTest)) && Number(source.alphaTest) > 0
+          ? Number(source.alphaTest) : 0.45);
+    } else if (alphaMode === "BLEND") {
+      material.transparent = true;
+      material.alphaTest = 0;
+      material.depthWrite = false;
+    }
+    material.userData.textureArt = "reference_relief";
+    material.userData.ownedTextures = [sourceMap];
+    material.needsUpdate = true;
+  }
+
+  // Reference dials (Speedmaster step dial, Nautilus ribbing, Royal Oak
+  // tapisserie, Vantara gem camouflage) and the Speedmaster tachymeter ring
+  // carry a generated print layer.  The mesh UVs are planar in the part's XY
+  // frame, so the canvas is a literal top-down view of the reference face.
+  const art = String(extras.dial_art || "");
+  if (art) {
+    const map = dialArtTexture(art, QUALITY[S.quality]?.dialTexture || 1024);
+    if (map) {
+      material.map = map;
+      // The canvas already carries the reference palette.  Multiply the print
+      // by a light tint of the canonical colour so colour edits stay visible,
+      // while the painted art is barely darkened.
+      material.color.copy(base).lerp(new THREE.Color(0xffffff), 0.88);
+      // A textured dial is a printed surface, not a polished metal one.  Low
+      // metalness keeps black dials black under the studio key light instead
+      // of turning them into grey mirrors.
+      material.metalness = Math.min(material.metalness, 0.04);
+      material.roughness = Math.max(material.roughness, 0.72);
+      material.envMapIntensity = Math.min(material.envMapIntensity, 0.30);
+      material.userData.dialArt = art;
+      if (QUALITY[S.quality]?.normal) {
+        const normal = dialArtNormalTexture(map);
+        if (normal) {
+          material.normalMap = normal;
+          const normalScale = 0.55;
+          material.normalScale.set(normalScale, normalScale);
+        }
+      }
+    }
+  }
   const kind = String(extras.texture || "none");
   const seed = textureSeed(extras, role, kind);
   if (kind !== "none" && S.quality !== "low") {
     material.bumpMap = patternTexture(kind, QUALITY[S.quality]?.texture || 256, seed);
     material.bumpScale = kind === "grain" ? 0.035 : kind === "weave" ? 0.05
+      : kind === "scales" ? 0.30
       : role === "dial" ? 0.02 : 0.012;
     material.needsUpdate = true;
   }
@@ -1228,6 +1424,45 @@ function patternTexture(kind, size, seed = 1) {
         ctx.fillRect(x, y, cell, cell);
       }
     }
+  } else if (kind === "scales") {
+    // Alligator/leather scales: staggered rounded cells with dark creases and
+    // a soft highlight per scale.  Used as a bump map, so luminance carries
+    // the relief rather than colour.
+    const rows = 4;
+    const cols = 4;
+    const cw = size / cols;
+    const ch = size / rows;
+    ctx.fillStyle = "#4c4c4c";
+    ctx.fillRect(0, 0, size, size);
+    for (let row = -1; row <= rows; row += 1) {
+      for (let col = -1; col <= cols; col += 1) {
+        const cx = (col + (row % 2 ? 0.5 : 0)) * cw + cw * 0.5;
+        const cy = row * ch + ch * 0.5;
+        const rx = cw * 0.40;
+        const ry = ch * 0.40;
+        ctx.save();
+        ctx.translate(cx, cy);
+        const grad = ctx.createRadialGradient(-rx * 0.25, -ry * 0.3, 1,
+          0, 0, Math.max(rx, ry));
+        grad.addColorStop(0, "#f2f2f2");
+        grad.addColorStop(0.55, "#c4c4c4");
+        grad.addColorStop(1, "#7e7e7e");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "rgba(20,20,20,0.92)";
+        ctx.lineWidth = Math.max(1.4, size * 0.012);
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(40,40,40,0.55)";
+        ctx.lineWidth = Math.max(0.8, size * 0.005);
+        ctx.beginPath();
+        ctx.moveTo(-rx * 0.55, 0);
+        ctx.quadraticCurveTo(0, ry * 0.12, rx * 0.55, 0);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
   } else if (kind === "grain") {
     const pixels = ctx.getImageData(0, 0, size, size);
     for (let i = 0; i < pixels.data.length; i += 4) {
@@ -1256,16 +1491,479 @@ function patternTexture(kind, size, seed = 1) {
   return texture;
 }
 
+/* Reference dial artwork.  Each painter receives a square canvas whose
+   inscribed circle is the dial, with 12 o'clock at the top edge.  The mesh
+   kernel plans the dial UVs onto that square, so this is a direct top-down
+   depiction of the reference face rather than a tiling surface finish. */
+function dialArtTexture(kind, size) {
+  const key = `dialart:${kind}:${size}`;
+  if (S.textureCache.has(key)) return S.textureCache.get(key);
+  const painter = DIAL_PAINTERS[kind];
+  if (!painter) return null;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  ctx.save();
+  painter(ctx, size);
+  ctx.restore();
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.wrapS = texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.anisotropy = Math.min(8,
+    S.renderer?.capabilities?.getMaxAnisotropy?.() || 1);
+  texture.needsUpdate = true;
+  S.textureCache.set(key, texture);
+  return texture;
+}
+
+/* Convert the painted dial print into a tangent-space normal map.
+
+   The ribbing, tapisserie and applied-marker relief in a reference dial is real
+   geometry, not a flat print.  The mesh kernel cannot stamp those surfaces, so
+   the viewer derives a normal map from the artwork's luminance.  It is a
+   presentation approximation (not a measured surface), but it gives the
+   Speedmaster registers, Nautilus ribs and Royal Oak tapisserie a genuine
+   raking-light response instead of reading as a sticker. */
+function dialArtNormalTexture(map) {
+  if (!map?.image?.getContext) return null;
+  const source = map.image;
+  const size = Math.min(1024, source.width || 1024);
+  const key = `dialart-normal:${map.uuid}:${size}`;
+  if (S.textureCache.has(key)) return S.textureCache.get(key);
+  const src = document.createElement("canvas");
+  src.width = src.height = size;
+  const srcCtx = src.getContext("2d", { willReadFrequently: true });
+  if (!srcCtx) return null;
+  srcCtx.drawImage(source, 0, 0, size, size);
+  let pixels;
+  try { pixels = srcCtx.getImageData(0, 0, size, size); } catch { return null; }
+  const data = pixels.data;
+  const out = document.createElement("canvas");
+  out.width = out.height = size;
+  const ctx = out.getContext("2d");
+  if (!ctx) return null;
+  const image = ctx.createImageData(size, size);
+  const strength = 2.4;
+  const luminance = (x, y) => {
+    const i = (Math.min(size - 1, Math.max(0, y)) * size
+      + Math.min(size - 1, Math.max(0, x))) * 4;
+    return (data[i] * 0.299 + data[i + 1] * 0.587 + data[i + 2] * 0.114) / 255;
+  };
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      const dx = (luminance(x + 1, y) - luminance(x - 1, y)) * strength;
+      const dy = (luminance(x, y + 1) - luminance(x, y - 1)) * strength;
+      let nx = -dx;
+      let ny = dy;
+      let nz = 1;
+      const inv = 1 / Math.hypot(nx, ny, nz);
+      nx *= inv; ny *= inv; nz *= inv;
+      const outIndex = (y * size + x) * 4;
+      image.data[outIndex] = Math.round((nx * 0.5 + 0.5) * 255);
+      image.data[outIndex + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      image.data[outIndex + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      image.data[outIndex + 3] = 255;
+    }
+  }
+  ctx.putImageData(image, 0, 0);
+  const texture = new THREE.CanvasTexture(out);
+  texture.colorSpace = THREE.NoColorSpace;
+  texture.wrapS = texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.anisotropy = Math.min(8,
+    S.renderer?.capabilities?.getMaxAnisotropy?.() || 1);
+  texture.needsUpdate = true;
+  S.textureCache.set(key, texture);
+  return texture;
+}
+
+function dialCircle(ctx, c, r) {
+  ctx.beginPath();
+  ctx.arc(c, c, r, 0, Math.PI * 2);
+}
+
+function dialSpacedText(ctx, text, x, y, spacing) {
+  const chars = [...String(text)];
+  const widths = chars.map((ch) => ctx.measureText(ch).width);
+  const total = widths.reduce((sum, w) => sum + w, 0)
+    + spacing * Math.max(0, chars.length - 1);
+  let cursor = x - total / 2;
+  ctx.textAlign = "left";
+  for (let i = 0; i < chars.length; i += 1) {
+    ctx.fillText(chars[i], cursor, y);
+    cursor += widths[i] + spacing;
+  }
+}
+
+function dialPolar(c, radius, angleDeg) {
+  const theta = (angleDeg - 90) * Math.PI / 180;
+  return [c + Math.cos(theta) * radius, c + Math.sin(theta) * radius];
+}
+
+function paintRegister(ctx, cx, cy, r, labels) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  const base = ctx.createRadialGradient(cx - r * 0.25, cy - r * 0.3, r * 0.05,
+    cx, cy, r);
+  base.addColorStop(0, "#1b1f24");
+  base.addColorStop(0.72, "#111419");
+  base.addColorStop(1, "#080a0d");
+  ctx.fillStyle = base;
+  ctx.fill();
+  // Snailed/bouchonné register floor: fine concentric rings catch the light the
+  // same way the lathe-turned subdials on the reference do.  This is printed
+  // relief backed by the derived normal map, not a measured surface.
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r * 0.96, 0, Math.PI * 2);
+  ctx.clip();
+  for (let ring = r * 0.06; ring < r; ring += Math.max(1, r * 0.035)) {
+    ctx.strokeStyle = "rgba(198,202,206,0.10)";
+    ctx.lineWidth = Math.max(0.7, r * 0.012);
+    ctx.beginPath();
+    ctx.arc(cx, cy, ring, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+  ctx.strokeStyle = "#d7d5cb";
+  ctx.lineWidth = Math.max(1.5, r * 0.035);
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(220,219,211,0.85)";
+  for (let i = 0; i < 60; i += 1) {
+    const major = i % 5 === 0;
+    const theta = (i / 60) * Math.PI * 2 - Math.PI / 2;
+    const inner = r * (major ? 0.78 : 0.86);
+    ctx.lineWidth = Math.max(1, r * (major ? 0.028 : 0.014));
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(theta) * inner, cy + Math.sin(theta) * inner);
+    ctx.lineTo(cx + Math.cos(theta) * r * 0.96,
+      cy + Math.sin(theta) * r * 0.96);
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#e8e6dd";
+  ctx.font = `${Math.max(10, Math.round(r * 0.20))}px "Helvetica Neue", Arial, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  for (const [label, angle] of labels) {
+    const [x, y] = dialPolar(0, r * 0.62, angle);
+    ctx.fillText(label, cx + x, cy + y);
+  }
+  ctx.restore();
+}
+
+function paintSpeedmasterDial(ctx, size) {
+  const c = size / 2;
+  const R = size / 2;
+  ctx.fillStyle = "#060708";
+  ctx.fillRect(0, 0, size, size);
+  const base = ctx.createRadialGradient(c * 0.86, c * 0.80, R * 0.02, c, c, R);
+  base.addColorStop(0, "#1b1e22");
+  base.addColorStop(0.55, "#0e1013");
+  base.addColorStop(1, "#050607");
+  dialCircle(ctx, c, R);
+  ctx.fillStyle = base;
+  ctx.fill();
+
+  // Step-dial shoulders and the printed fifth-of-a-second track.
+  ctx.strokeStyle = "rgba(120,124,128,0.45)";
+  ctx.lineWidth = R * 0.010;
+  dialCircle(ctx, c, R * 0.965);
+  ctx.stroke();
+  dialCircle(ctx, c, R * 0.905);
+  ctx.stroke();
+  for (let i = 0; i < 300; i += 1) {
+    const major = i % 5 === 0;
+    const theta = (i / 300) * Math.PI * 2 - Math.PI / 2;
+    const inner = R * (major ? 0.912 : 0.924);
+    const outer = R * 0.936;
+    ctx.strokeStyle = major ? "rgba(238,238,232,0.95)"
+      : "rgba(216,216,210,0.62)";
+    ctx.lineWidth = Math.max(1, R * (major ? 0.007 : 0.003));
+    ctx.beginPath();
+    ctx.moveTo(c + Math.cos(theta) * inner, c + Math.sin(theta) * inner);
+    ctx.lineTo(c + Math.cos(theta) * outer, c + Math.sin(theta) * outer);
+    ctx.stroke();
+  }
+
+  const rx = R * 0.44;
+  const rr = R * 0.245;
+  const ry = R * 0.44;
+  paintRegister(ctx, c - rx, c, rr,
+    [["60", 0], ["40", 240], ["20", 120]]);
+  paintRegister(ctx, c + rx, c, rr,
+    [["30", 0], ["20", 240], ["10", 120]]);
+  paintRegister(ctx, c, c + ry, rr,
+    [["12", 0], ["9", 270], ["6", 180], ["3", 90]]);
+
+  // Omega wordmark and model lines, as on the Moonwatch step dial.
+  ctx.fillStyle = "#ecebe4";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `700 ${Math.round(R * 0.105)}px Georgia, "Times New Roman", serif`;
+  ctx.fillText("\u03A9", c, c - R * 0.50);
+  ctx.font = `600 ${Math.round(R * 0.072)}px Georgia, "Times New Roman", serif`;
+  dialSpacedText(ctx, "OMEGA", c, c - R * 0.395, R * 0.012);
+  ctx.font = `italic 600 ${Math.round(R * 0.062)}px Georgia, "Times New Roman", serif`;
+  ctx.fillText("Speedmaster", c, c - R * 0.318);
+  ctx.font = `600 ${Math.round(R * 0.033)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "PROFESSIONAL", c, c - R * 0.245, R * 0.008);
+  ctx.fillStyle = "rgba(220,219,211,0.9)";
+  ctx.font = `600 ${Math.round(R * 0.026)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "SWISS MADE", c, c + R * 0.845, R * 0.006);
+}
+
+function paintSpeedmasterBezel(ctx, size) {
+  const c = size / 2;
+  const R = size / 2;
+  ctx.fillStyle = "#08090b";
+  ctx.fillRect(0, 0, size, size);
+  const base = ctx.createRadialGradient(c, c, R * 0.72, c, c, R);
+  base.addColorStop(0, "#101318");
+  base.addColorStop(0.85, "#090b0e");
+  base.addColorStop(1, "#050607");
+  dialCircle(ctx, c, R);
+  ctx.fillStyle = base;
+  ctx.fill();
+
+  // Tachymeter graduations and the fifth-position minor ticks.
+  for (let i = 0; i < 120; i += 1) {
+    const theta = (i / 120) * Math.PI * 2 - Math.PI / 2;
+    const major = i % 5 === 0;
+    ctx.strokeStyle = major ? "rgba(238,236,228,0.95)"
+      : "rgba(210,208,200,0.55)";
+    ctx.lineWidth = Math.max(1, R * (major ? 0.006 : 0.0028));
+    ctx.beginPath();
+    ctx.moveTo(c + Math.cos(theta) * R * 0.935,
+      c + Math.sin(theta) * R * 0.935);
+    ctx.lineTo(c + Math.cos(theta) * R * 0.988,
+      c + Math.sin(theta) * R * 0.988);
+    ctx.stroke();
+  }
+
+  const values = [60, 65, 70, 75, 80, 85, 90, 100, 110, 120, 130, 140, 150,
+    160, 170, 180, 190, 200, 225, 250, 275, 300, 350, 400, 500];
+  ctx.fillStyle = "#efede5";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `600 ${Math.round(R * 0.044)}px "Helvetica Neue", Arial, sans-serif`;
+  for (const value of values) {
+    const angle = 21600 / value;
+    const theta = (angle - 90) * Math.PI / 180;
+    const radius = R * 0.858;
+    const x = c + Math.cos(theta) * radius;
+    const y = c + Math.sin(theta) * radius;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle * Math.PI / 180);
+    ctx.fillText(String(value), 0, 0);
+    ctx.restore();
+  }
+
+  // "TACHYMÈTRE" sits between the 60 and 65 marks on the reference bezel.
+  const labelAngle = 12;
+  const labelTheta = (labelAngle - 90) * Math.PI / 180;
+  ctx.save();
+  ctx.translate(c + Math.cos(labelTheta) * R * 0.912,
+    c + Math.sin(labelTheta) * R * 0.912);
+  ctx.rotate(labelAngle * Math.PI / 180);
+  ctx.font = `600 ${Math.round(R * 0.026)}px "Helvetica Neue", Arial, sans-serif`;
+  ctx.textAlign = "center";
+  dialSpacedText(ctx, "TACHYM\u00C8TRE", 0, 0, R * 0.005);
+  ctx.restore();
+
+  // "Dot over 90": the small lume pip just outside the 90 numeral.
+  const dotTheta = (21600 / 90 - 90) * Math.PI / 180;
+  ctx.beginPath();
+  ctx.arc(c + Math.cos(dotTheta) * R * 0.905,
+    c + Math.sin(dotTheta) * R * 0.905, R * 0.011, 0, Math.PI * 2);
+  ctx.fillStyle = "#efede5";
+  ctx.fill();
+}
+
+function paintNautilusDial(ctx, size) {
+  const c = size / 2;
+  const R = size / 2;
+  ctx.fillStyle = "#3c432a";
+  ctx.fillRect(0, 0, size, size);
+  const base = ctx.createRadialGradient(c * 0.9, c * 0.86, R * 0.02, c, c, R);
+  base.addColorStop(0, "#9aa274");
+  base.addColorStop(0.42, "#78804f");
+  base.addColorStop(0.78, "#5a6038");
+  base.addColorStop(1, "#3f4527");
+  dialCircle(ctx, c, R);
+  ctx.fillStyle = base;
+  ctx.fill();
+
+  // Horizontal embossed ribbing, the 5711's signature dial texture.
+  ctx.save();
+  dialCircle(ctx, c, R);
+  ctx.clip();
+  const step = Math.max(4, R * 0.033);
+  for (let y = c - R; y <= c + R; y += step) {
+    ctx.strokeStyle = "rgba(236,237,214,0.20)";
+    ctx.lineWidth = Math.max(1, R * 0.006);
+    ctx.beginPath();
+    ctx.moveTo(0, y + step * 0.18);
+    ctx.lineTo(size, y + step * 0.18);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(22,27,14,0.30)";
+    ctx.beginPath();
+    ctx.moveTo(0, y + step * 0.72);
+    ctx.lineTo(size, y + step * 0.72);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Fine minutes track.
+  ctx.strokeStyle = "rgba(232,229,202,0.8)";
+  for (let i = 0; i < 60; i += 1) {
+    const major = i % 5 === 0;
+    const theta = (i / 60) * Math.PI * 2 - Math.PI / 2;
+    const inner = R * (major ? 0.925 : 0.945);
+    ctx.lineWidth = Math.max(1, R * (major ? 0.006 : 0.0025));
+    ctx.beginPath();
+    ctx.moveTo(c + Math.cos(theta) * inner, c + Math.sin(theta) * inner);
+    ctx.lineTo(c + Math.cos(theta) * R * 0.972,
+      c + Math.sin(theta) * R * 0.972);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#eee9cc";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `600 ${Math.round(R * 0.030)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "PATEK PHILIPPE", c, c - R * 0.60, R * 0.007);
+  ctx.font = `500 ${Math.round(R * 0.023)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "GENEVE", c, c - R * 0.545, R * 0.009);
+  ctx.fillStyle = "rgba(232,229,202,0.82)";
+  ctx.font = `500 ${Math.round(R * 0.022)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "SWISS MADE", c, c + R * 0.86, R * 0.005);
+}
+
+function paintRoyalOakDial(ctx, size) {
+  const c = size / 2;
+  const R = size / 2;
+  ctx.fillStyle = "#0f2436";
+  ctx.fillRect(0, 0, size, size);
+  const base = ctx.createRadialGradient(c * 0.88, c * 0.84, R * 0.02, c, c, R);
+  base.addColorStop(0, "#2f5a80");
+  base.addColorStop(0.5, "#1f4569");
+  base.addColorStop(1, "#102a42");
+  dialCircle(ctx, c, R);
+  ctx.fillStyle = base;
+  ctx.fill();
+
+  // Grande Tapisserie: a grid of raised pyramids, faked with alternating
+  // bevels.  It is a printed stand-in for the stamped dial, not a stamping.
+  ctx.save();
+  dialCircle(ctx, c, R * 0.985);
+  ctx.clip();
+  const cell = R * 0.052;
+  for (let row = -Math.ceil(R / cell); row <= Math.ceil(R / cell); row += 1) {
+    for (let col = -Math.ceil(R / cell); col <= Math.ceil(R / cell); col += 1) {
+      const x = c + col * cell;
+      const y = c + row * cell;
+      if ((x - c) ** 2 + (y - c) ** 2 > (R * 1.02) ** 2) continue;
+      ctx.fillStyle = (row + col) % 2 ? "rgba(78,124,164,0.30)"
+        : "rgba(11,31,49,0.34)";
+      ctx.fillRect(x + 1, y + 1, cell - 2, cell - 2);
+      ctx.strokeStyle = "rgba(168,198,224,0.22)";
+      ctx.lineWidth = Math.max(1, cell * 0.07);
+      ctx.beginPath();
+      ctx.moveTo(x + 1, y + cell - 2);
+      ctx.lineTo(x + 1, y + 1);
+      ctx.lineTo(x + cell - 2, y + 1);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(5,17,28,0.30)";
+      ctx.beginPath();
+      ctx.moveTo(x + cell - 2, y + 1);
+      ctx.lineTo(x + cell - 2, y + cell - 2);
+      ctx.lineTo(x + 1, y + cell - 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+
+  ctx.strokeStyle = "rgba(226,232,238,0.72)";
+  for (let i = 0; i < 60; i += 1) {
+    const major = i % 5 === 0;
+    const theta = (i / 60) * Math.PI * 2 - Math.PI / 2;
+    const inner = R * (major ? 0.930 : 0.950);
+    ctx.lineWidth = Math.max(1, R * (major ? 0.006 : 0.0025));
+    ctx.beginPath();
+    ctx.moveTo(c + Math.cos(theta) * inner, c + Math.sin(theta) * inner);
+    ctx.lineTo(c + Math.cos(theta) * R * 0.975,
+      c + Math.sin(theta) * R * 0.975);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#eef2f6";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = `600 ${Math.round(R * 0.030)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "AUDEMARS PIGUET", c, c - R * 0.585, R * 0.006);
+  ctx.font = `500 ${Math.round(R * 0.020)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "AUTOMATIC", c, c - R * 0.535, R * 0.008);
+  ctx.fillStyle = "rgba(226,232,238,0.82)";
+  ctx.font = `500 ${Math.round(R * 0.021)}px "Helvetica Neue", Arial, sans-serif`;
+  dialSpacedText(ctx, "SWISS MADE", c, c + R * 0.86, R * 0.005);
+}
+
+const DIAL_PAINTERS = {
+  speedmaster: paintSpeedmasterDial,
+  speedmaster_bezel: paintSpeedmasterBezel,
+  nautilus: paintNautilusDial,
+  royaloak: paintRoyalOakDial,
+};
+
 function applyQualityMaterials() {
+  const vantara = S.watchArt === "vantara";
   for (const part of S.parts) {
     const material = part.material;
     const extras = material?.userData?.sourceExtras || {};
     const kind = String(extras.texture || "none");
     if (material?.isMeshStandardMaterial) {
+      const preset = QUALITY[S.quality] || QUALITY.high;
+      const role = part.userData?.role || "part";
+      const materialKey = String(extras.material_key || "");
       material.bumpMap = kind !== "none" && S.quality !== "low"
-        ? patternTexture(kind, QUALITY[S.quality]?.texture || 256,
-          textureSeed(extras, part.userData?.role || "part", kind)) : null;
-      material.envMapIntensity = envIntensity(part.userData?.role || "part");
+        ? patternTexture(kind, preset.texture || 256,
+          textureSeed(extras, role, kind)) : null;
+      if (kind === "scales") material.bumpScale = 0.30;
+      if (material.userData?.dialArt) {
+        const art = material.userData.dialArt;
+        const normal = preset.normal ? dialArtNormalTexture(material.map) : null;
+        material.normalMap = normal;
+        if (normal) {
+          const normalScale = 0.55;
+          material.normalScale.set(normalScale, normalScale);
+        }
+        material.envMapIntensity = Math.min(envIntensity(role), 0.30);
+      } else if (material.userData?.textureArt) {
+        // Embedded reference reliefs keep their matte dielectric lighting
+        // regardless of the Vantara role presets.
+        material.envMapIntensity = envIntensity(role);
+      } else {
+        let boost = 1.0;
+        if (vantara) {
+          if (role === "case" && materialKey === "steel") boost = 1.70;
+          else if (role === "case" && materialKey === "rose_gold") boost = 1.65;
+          else if (role === "case" && materialKey === "dial") {
+            boost = String(extras.finish || "") === "matte" ? 0.85 : 1.25;
+          } else if (role === "dial" && materialKey === "dial") boost = 1.02;
+          else if (role === "hand" && materialKey === "dial") boost = 1.10;
+          else if (materialKey === "gold" || materialKey === "rose_gold") boost = 1.55;
+          else if (role === "custom" && materialKey === "steel") boost = 1.50;
+          else if (role === "custom") boost = 1.05;
+          else if (role === "complication") boost = 1.35;
+          else if (role === "strap") boost = 0.85;
+          else if (role === "movement") boost = 1.15;
+        }
+        material.envMapIntensity = envIntensity(role) * boost;
+      }
       material.needsUpdate = true;
     }
   }
@@ -1279,7 +1977,7 @@ function setQuality(name) {
   const preset = QUALITY[key];
   if (S.renderer) {
     S.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, preset.pixelRatio));
-    S.renderer.toneMappingExposure = preset.exposure;
+    S.renderer.toneMappingExposure = qualityExposure();
     S.renderer.shadowMap.enabled = preset.shadows;
   }
   if (S.keyLight?.shadow) {
@@ -1674,18 +2372,27 @@ function pick(clientX, clientY) {
 }
 
 function disposeObject(object) {
+  const ownedTextures = new Set();
   object?.traverse?.((child) => {
     if (!child.isMesh) return;
     child.geometry?.dispose?.();
     S.stats.disposedGeometries += 1;
     const materials = Array.isArray(child.material) ? child.material : [child.material];
     for (const material of materials) {
-      // Cached procedural textures are shared by later models; disposing a
-      // material must never dispose those textures.
+      // Only textures that arrived embedded with this model are owned here.
+      // Cached procedural textures are shared by later models and must never
+      // be disposed with a material.
+      for (const texture of material?.userData?.ownedTextures || []) {
+        if (texture?.isTexture) ownedTextures.add(texture);
+      }
       material?.dispose?.();
       S.stats.disposedMaterials += 1;
     }
   });
+  for (const texture of ownedTextures) {
+    texture.dispose?.();
+    S.stats.disposedTextures += 1;
+  }
 }
 
 function resourceStats() {

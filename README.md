@@ -52,12 +52,16 @@ python3 -m watchcad show dress.json
 python3 -m watchcad verify dress.json
 python3 -m watchcad build dress.json -o out/dress
 python3 -m watchcad export dress.json --format pdf -o out/dress.pdf
+
+# 3. Turn one reference photograph into a reviewable design + package
+python3 -m watchcad from-image reference.png --diameter 40 -o image.json
+python3 -m watchcad from-image reference.png --build out/image-study
 ```
 
 Run the test suite:
 
 ```bash
-python3 -m unittest discover -s tests -v     # 366 tests, ~345 s
+python3 -m unittest discover -s tests -v     # 388 tests, ~350 s
 
 # browser smoke test (Node 18+, no npm packages)
 python3 -m watchcad serve --port 8766 &
@@ -146,9 +150,11 @@ the rectangular watch.
   active as a complete fallback.
 - **Render quality presets.** Low, Medium and High change tessellation, shadow
   size, pixel ratio and procedural texture size; scenes are cached per quality
-  and textures are reused by the viewer. Geometry dimensions and verification
-  are identical across presets — quality is a performance hint, not an
-  engineering-accuracy setting.
+  and textures are reused by the viewer. **Ultra** is the opt-in photo preset:
+  2K dial and bezel prints, a 4K shadow map, 1K finish maps and 0.03 mm B-rep
+  tessellation. It is heavier on software WebGL, so it is never selected by
+  default. Geometry dimensions and verification are identical across presets —
+  quality is a performance hint, not an engineering-accuracy setting.
 - **Conversational assistant.** The right panel is a chat-first assistant, not a
   one-shot prompt box. Most messages are answered directly: it can explain a
   material, compare movements, research a standard, inspect the current design
@@ -344,12 +350,63 @@ These scene meshes are **parametric approximations** used for real-time
 rendering and STL/OBJ/glTF output. Chamfers, curved crystals and knurls are
 generated deterministically and labelled as approximations.
 
+Non-circular references are no longer forced through a revolved circle.
+`watchcad/shapes.py` owns normalised cushion, octagon, tonneau and measured
+silhouettes; `case.outline` turns them into lofted case bands, bezels, rehauts,
+dials, crystals and gaskets, and the Nautilus/Royal Oak integrated-bracelet
+references suppress separate spring-bar lugs. The Royal Oak screws sit over the
+outline flats and the Speedmaster starter adds the requested visual-only date
+aperture at 4:30 plus a 10 o'clock quick-set corrector; the cited Moonwatch
+reference itself has no date, and the spec says so.
+
+`watchcad/image_build.py` turns one photograph (bytes, path, data URL or URL)
+into the same kind of design: it measures the silhouette from the subject
+mask, classifies the case/dial/strap palette, authors abstract low-relief parts
+from salient dial regions, writes a canonical spec and can build the full
+package. A single view has no scale bar, so the width is explicitly inferred
+(default 40 mm) and no movement, gem count, logo or trade dress is reproduced.
+
+The Vantara starter builds its visible automaton scene as **reference-guided
+3-D sculpt models** in the `watchcad/vantara/` package (public facade
+`watchcad/vantara_models.py`). The seated blue-tropical-shirt figure on its
+carved oval-back gold throne, rose-gold camo grand piano with white Bengal
+tiger, tawny lion with a dark mane on the curved green baguette plaque, solid
+pale-gold elephant-head medallion crest, spherical triple-axis rose-gold
+tourbillon cage and two white pavé music-box barrels are multi-part,
+multi-colour closed meshes assembled from ellipsoids, tapered swept tubes,
+ear-clipped extruded silhouettes, bevelled gem tiles, lathed solids of
+revolution, toothed gears, rails, radial posts and faceted purple jewels. The
+black lacquered stage exposes skeleton wheels, curved rose-gold bridges and
+jewelled chatons between the scenes; the 12 o'clock subdial carries a green
+guilloché medallion framed by a dense two-row green/white camo-baguette ring
+with green leaf hands; the bezel and flank carry their own dense channel-set
+baguette mosaics, the lugs are swept white-metal horns with camo tiles, the
+3 o'clock crown is fluted rose gold paired with the violin-shaped winding
+crank, and the strap uses flat bevelled rectangular alligator scales. No
+reference image or embedded texture map is pasted onto the dial. The sculpt
+pass was informed by comparing a local-only reference bank of public product
+images and video frames (the Jacob & Co. official film, WatchAdvice press
+stills and press clips); those third-party media are not committed, embedded,
+UV-mapped or redistributed. The sculptures rise as full-volume layered
+geometry on the lowered dial stage under the tall domed crystal; their layout,
+proportions and palettes remain inferred visual approximations. Brand
+wordmarks, logos, gem counts and certified sculpture likenesses are not
+reproduced.
+
+`watchcad/relief.py` remains an optional, generic presentation utility for
+turning a user-supplied masked RGBA crop into a deterministic bas-relief mesh
+with an embedded glTF texture; no third-party Vantara reference images are
+bundled. The viewer's embedded-map support still handles sRGB `MASK` alpha,
+painted-dielectric shading and model-owned texture disposal.
+
 A second, optional path produces **genuine B-rep**. `watchcad/brep.py` builds
 analytic solids from the solved scene — gear outlines from real tooth counts
 and modules, revolved profiles for round parts, extruded outlines for prisms,
 and an honest axis-aligned `bounds` fallback for parts that cannot be recovered
-analytically. The default Vantara rebuilds 276 scene parts with 148 prisms,
-92 revolutions, 12 gears and 24 bounds solids. Typed feature documents
+analytically. The default Vantara rebuilds 414 scene parts: the 12 wheels
+recover analytic gears, the simpler case and dial solids recover revolved or
+prismatic profiles, and the remaining sculpted automaton meshes honestly fall
+back to axis-aligned `bounds` solids. Typed feature documents
 (`custom.features`) add editable primitives, sweeps, springs, booleans,
 fillets, chamfers, shells and holes with an explicit dependency graph. A
 feature root is triangulated for the viewport from the same analytic solid that
@@ -865,11 +922,23 @@ Some deliberate design choices:
   installed, `model.step` is an AP214/AP242 B-rep assembly that is re-imported
   and validated; without it, the package falls back to `model.faceted.step` and
   says so. The faceted file is triangles, never editable parametric CAD.
-- **Scene reconstruction is analytic, not manufacturer geometry.** 276 Vantara
-  scene parts rebuild as 148 prisms, 92 revolutions, 12 gears and 24
-  axis-aligned `bounds` solids. The bounds fallback is honest but coarse; it is
-  not a recovered CAD feature tree. Feature documents are editable B-rep, but
-  only the features a user or tool actually authors.
+- **Scene reconstruction is analytic, not manufacturer geometry.** The 414
+  Vantara scene parts rebuild with analytic gears, revolved/prismatic case
+  parts and honest axis-aligned `bounds` solids for most of the sculpted
+  automaton meshes. The bounds fallback is honest but coarse; it is not a
+  recovered CAD feature tree. Feature documents are editable B-rep, but only
+  the features a user or tool actually authors.
+- **Vantara scene sculptures are reference-guided 3-D approximations.** The
+  figurine/throne, elephant medallion crest, piano with white tiger, lion
+  plaque, spherical tourbillon cage, exposed stage movement details, lugs and
+  visible music-box barrels are multi-part, multi-colour volumetric meshes
+  sculpted from authored primitives and compared against local-only public web
+  images/video frames; they are not recovered sculpture, gem counts or measured
+  solids. Exact scan/CAD-level likeness is not claimed: glossy crystal
+  reflections, occlusion and varying zoom/lighting in web media cannot yield a
+  calibrated multi-view capture. Brand wordmarks and trade dress are omitted,
+  no third-party reference crop or embedded texture is used in the runtime
+  scene, and no reference media are committed to the repository.
 - **Gear tooth profiles are presentation-grade** radial-cycloidal
   approximations. Ratios and centre distances are exact; phase alignment leaves
   a meshing clearance. Contact stress, true involute conjugate action, wear and

@@ -154,6 +154,8 @@ from .critic import critique
 from .llm import LLMConfig
 from .modules import MODULES, QUARTZ_MODULES
 from . import calibration as calibration_db
+from . import appearance as appearance_db
+from . import image_build as image_build_db
 from . import calibre_geometry
 from . import interference as interference_db
 from . import kernel as kernel_db
@@ -489,7 +491,7 @@ class Studio:
         the low preset is safe on an integrated GPU.
         """
         quality = str(quality or "high").lower()
-        if quality not in ("low", "medium", "high"):
+        if quality not in ("low", "medium", "high", "ultra"):
             quality = "high"
         if quality == "high" and self.scene:
             return self.scene
@@ -1263,6 +1265,27 @@ def _re_run_vision_job(job, payload: dict) -> dict:
 # HTTP
 # ---------------------------------------------------------------------------
 
+def _decode_data_url_bytes(value: str) -> bytes:
+    import base64
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError("image data URL is required")
+    match = re.match(r"^data:([^;,]+)?(;base64)?,(.*)$", text, re.DOTALL)
+    if match:
+        payload = match.group(3) or ""
+        if match.group(2):
+            try:
+                return base64.b64decode(payload, validate=False)
+            except Exception as exc:
+                raise ValueError(f"invalid base64 image data: {exc}") from exc
+        return payload.encode("utf-8")
+    # Raw base64 fallback (no data: prefix).
+    try:
+        return base64.b64decode(text, validate=True)
+    except Exception as exc:
+        raise ValueError(f"expected a data URL or base64 image: {exc}") from exc
+
+
 def _jsonable(obj):
     return json.dumps(obj, default=str, allow_nan=False)
 
@@ -1529,6 +1552,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, f"unknown report {report_id!r}")
                 return
             self._json(200, {"report": report})
+            return
+
+        if route == "/api/appearance/capabilities":
+            cfg = _conversation_config(session.session_id)
+            self._json(200, {
+                "available": appearance_db.vision_available(),
+                "llm_available": bool(cfg.available),
+                "llm_vision_configured": bool(cfg.vision_model or cfg.model),
+                "paths": list(appearance_db.APPEARANCE_PATHS),
+                "max_single_view_confidence": appearance_db.MAX_SINGLE_VIEW_CONFIDENCE,
+                "max_llm_confidence": appearance_db.MAX_LLM_CONFIDENCE,
+                "notes": [
+                    "Deterministic appearance analysis is local and review-only.",
+                    "No dimension, movement identity or gem count is inferred from pixels.",
+                    "Accepted appearance patches still require explicit review and a revision fence.",
+                ],
+            })
             return
         if route == "/api/engineering/reports":
             self._json(200, {
@@ -2612,6 +2652,245 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"analysis": report, "report": report,
                              "revision": studio.revision,
                              "checksum": studio.solved.get("derived.checksum")})
+            return
+
+        if route == "/api/appearance/analyse":
+            import base64
+            image_data_url = str(body.get("image_data_url") or "")
+            blob = b""
+            reference_id = str(body.get("reference_id") or "")
+            if image_data_url:
+                try:
+                    blob = _decode_data_url_bytes(image_data_url)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+            else:
+                reference = get_store().get_reference(reference_id) if reference_id else None
+                if reference is None or reference.get("session_id") != session.session_id:
+                    self._error(404, "image_data_url or a known reference is required")
+                    return
+                asset = get_store().get_reference_asset(
+                    str(reference.get("asset_id") or ""), include_bytes=True)
+                if asset is None:
+                    self._error(404, "reference asset not found")
+                    return
+                blob = bytes(asset.get("content") or b"")
+                mime = str(asset.get("mime_type") or "image/png")
+                image_data_url = "data:" + mime + ";base64," + base64.b64encode(blob).decode("ascii")
+            try:
+                analysis = appearance_db.analyse_raster(blob)
+            except appearance_db.AppearanceError as exc:
+                self._error(400, str(exc))
+                return
+            proposal = appearance_db.propose_appearance(analysis, studio.solved)
+            llm_result = {"available": False, "patches": [], "observations": []}
+            if bool(body.get("use_llm") or body.get("use_vision")):
+                llm_result = appearance_db.propose_with_llm(
+                    blob, analysis, config=_conversation_config(session.session_id),
+                    image_data_url=image_data_url)
+                # Merge unique LLM patches after deterministic ones; keep review fence.
+                seen = {(p.get("path"), str(p.get("value"))) for p in proposal.get("patches") or []}
+                for patch in llm_result.get("patches") or []:
+                    key = (patch.get("path"), str(patch.get("value")))
+                    if key in seen or patch.get("path") not in appearance_db.APPEARANCE_PATHS:
+                        continue
+                    patch = dict(patch)
+                    patch["id"] = "llm_" + str(len(proposal["patches"]) + 1)
+                    patch["current"] = studio.solved.get(patch["path"])
+                    patch["changed"] = patch["current"] != patch["value"]
+                    proposal["patches"].append(patch)
+                    seen.add(key)
+            report = {
+                "kind": "appearance",
+                "schema_version": appearance_db.APPEARANCE_SCHEMA_VERSION,
+                "reference_id": reference_id,
+                "source_references": [reference_id] if reference_id else [],
+                "analysis": analysis,
+                "proposal": proposal,
+                "llm": llm_result,
+                "revision": studio.revision,
+                "checksum": studio.solved.get("derived.checksum"),
+                "can_mutate_spec": False,
+                "requires_human_review": True,
+                "accuracy_status": "measured",
+            }
+            stored = get_store().create_report(
+                session.session_id, "appearance", report,
+                reference_id=reference_id,
+                checksum=str(studio.solved.get("derived.checksum") or ""),
+                revision=studio.revision)
+            self._json(200, {
+                "analysis": analysis,
+                "proposal": proposal,
+                "llm": llm_result,
+                "report": stored,
+                "revision": studio.revision,
+                "checksum": studio.solved.get("derived.checksum"),
+            })
+            return
+
+        if route == "/api/image-build":
+            image_data_url = str(body.get("image_data_url") or "")
+            reference_id = str(body.get("reference_id") or "")
+            label = "upload"
+            blob = b""
+            if image_data_url:
+                try:
+                    blob = _decode_data_url_bytes(image_data_url)
+                except ValueError as exc:
+                    self._error(400, str(exc))
+                    return
+            else:
+                reference = get_store().get_reference(reference_id) if reference_id else None
+                if reference is None or reference.get("session_id") != session.session_id:
+                    self._error(404, "image_data_url or a known reference is required")
+                    return
+                asset = get_store().get_reference_asset(
+                    str(reference.get("asset_id") or ""), include_bytes=True)
+                if asset is None:
+                    self._error(404, "reference asset not found")
+                    return
+                blob = bytes(asset.get("content") or b"")
+                label = str(reference.get("title") or label)
+            try:
+                package = image_build_db.analyse_source(
+                    blob, diameter_mm=float(body.get("diameter_mm") or 40.0),
+                    max_parts=int(body.get("max_parts") or
+                                  image_build_db.MAX_RELIEF_PARTS))
+                spec = image_build_db.spec_from_image(
+                    blob, str(body.get("name") or label),
+                    diameter_mm=float(body.get("diameter_mm") or 40.0),
+                    max_parts=int(body.get("max_parts") or
+                                  image_build_db.MAX_RELIEF_PARTS))
+            except (image_build_db.ImageBuildError, appearance_db.AppearanceError) as exc:
+                self._error(400, str(exc))
+                return
+            payload = {
+                "kind": "image-build",
+                "schema_version": image_build_db.IMAGE_BUILD_SCHEMA_VERSION,
+                "reference_id": reference_id,
+                "analysis": package["analysis"],
+                "outline": package["outline"],
+                "parts": package["parts"],
+                "spec": package["spec"],
+                "requires_review": True,
+                "revision": studio.revision,
+                "checksum": studio.solved.get("derived.checksum"),
+            }
+            if body.get("apply"):
+                try:
+                    studio.commit(
+                        spec,
+                        expected_revision=self._expected_revision(body),
+                        label="Image build: " + label[:50],
+                        component="image")
+                except Exception as exc:  # noqa: BLE001 - report a clean conflict
+                    self._error(409, str(exc))
+                    return
+                session.checkpoint("Image build", "image", force=True)
+                payload["state"] = studio.snapshot()
+            self._json(200, payload)
+            return
+
+        if route == "/api/appearance/apply":
+            report_id = str(body.get("report_id") or "")
+            report = get_store().get_report(report_id) if report_id else None
+            if report_id and (report is None or report.get("session_id") != session.session_id):
+                self._error(404, f"unknown report {report_id!r}")
+                return
+            proposal = body.get("proposal")
+            if proposal is None and isinstance(report, dict):
+                proposal = report.get("proposal")
+            if not isinstance(proposal, dict):
+                self._error(400, "proposal or report_id is required")
+                return
+            accepted = body.get("accepted_ids") or body.get("accepted") or []
+            if not isinstance(accepted, list):
+                self._error(400, "accepted_ids must be a list")
+                return
+            try:
+                ops = appearance_db.select_ops(proposal, accepted)
+            except appearance_db.AppearanceError as exc:
+                self._error(400, str(exc))
+                return
+            if not ops:
+                self._error(400, "no accepted appearance patches selected")
+                return
+            expected = self._expected_revision(body)
+            if expected is None:
+                self._error(409, "expected_revision is required for appearance apply")
+                return
+            label = str(body.get("label") or "Apply reference appearance")
+            try:
+                with studio.lock:
+                    candidate = studio.spec.copy()
+                    for op in ops:
+                        candidate.set(op["path"], op["value"], tag="user",
+                                      note="appearance match from reference (reviewed)")
+                    revision = studio.commit(candidate, expected_revision=expected,
+                                             component="appearance", label=label)
+            except RevisionConflict:
+                raise
+            except Exception as exc:
+                self._error(400, str(exc))
+                return
+            session.checkpoint(label, "appearance")
+            applied_record = {
+                "kind": "appearance_apply",
+                "report_id": report_id,
+                "accepted_ids": [str(item) for item in accepted],
+                "ops": ops,
+                "revision": revision,
+                "checksum": studio.solved.get("derived.checksum"),
+                "can_mutate_spec": False,
+                "requires_human_review": False,
+                "accuracy_status": "user_confirmed",
+            }
+            stored = get_store().create_report(
+                session.session_id, "appearance_apply", applied_record,
+                reference_id=str((report or {}).get("reference_id") or ""),
+                checksum=str(studio.solved.get("derived.checksum") or ""),
+                revision=revision)
+            self._json(200, studio.snapshot({
+                "applied": True,
+                "ops": ops,
+                "report": stored,
+                "revision": revision,
+            }))
+            return
+
+        if route == "/api/appearance/compare":
+            import base64
+            ref_url = str(body.get("reference_data_url") or "")
+            render_url = str(body.get("render_data_url") or "")
+            if not ref_url or not render_url:
+                self._error(400, "reference_data_url and render_data_url are required")
+                return
+            try:
+                reference_blob = _decode_data_url_bytes(ref_url)
+                render_blob = _decode_data_url_bytes(render_url)
+            except ValueError as exc:
+                self._error(400, str(exc))
+                return
+            try:
+                comparison = appearance_db.compare_rasters(reference_blob, render_blob)
+            except appearance_db.AppearanceError as exc:
+                self._error(400, str(exc))
+                return
+            record = {
+                "kind": "appearance_compare",
+                "comparison": comparison,
+                "revision": studio.revision,
+                "checksum": studio.solved.get("derived.checksum"),
+                "can_mutate_spec": False,
+                "requires_human_review": True,
+            }
+            stored = get_store().create_report(
+                session.session_id, "appearance_compare", record,
+                checksum=str(studio.solved.get("derived.checksum") or ""),
+                revision=studio.revision)
+            self._json(200, {"comparison": comparison, "report": stored})
             return
 
         if route == "/api/measurements/manual":

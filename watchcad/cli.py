@@ -16,6 +16,7 @@ import os
 import sys
 
 from . import exporters, mesh as M
+from . import image_build
 from .build import build, slugify
 from .drawing import drawing_set, to_dxf, to_svg, write_drawings, write_pdf
 from .nlp import ParseResult, describe, ideas, parse, preset_prompt
@@ -140,6 +141,37 @@ def cmd_verify(args) -> int:
     return 1 if s["fail"] else 0
 
 
+def cmd_from_image(args) -> int:
+    try:
+        spec = image_build.spec_from_image(
+            args.image, args.name, diameter_mm=args.diameter,
+            max_parts=args.max_parts)
+    except image_build.ImageBuildError as exc:
+        raise SystemExit(str(exc))
+    solved, _, checks, _ = _prepare(spec)
+    failures = [row["id"] for row in checks if row.get("verdict") == "fail"]
+    if args.build:
+        try:
+            result = image_build.build_from_image(
+                args.image, args.build, name=args.name,
+                diameter_mm=args.diameter, max_parts=args.max_parts,
+                force=args.force)
+        except image_build.ImageBuildError as exc:
+            raise SystemExit(str(exc))
+        print(f"built {result['root']}  ({len(result['files'])} files, "
+              f"{len(result['failures'])} failed check(s))")
+        return 1 if result["failures"] else 0
+    text = solved.to_json()
+    if args.out:
+        _write(args.out, text)
+        print(f"wrote {args.out}  ({solved.summary()})")
+        if failures:
+            print("failed checks: " + ", ".join(failures))
+    else:
+        print(text)
+    return 1 if failures else 0
+
+
 def cmd_build(args) -> int:
     spec = _load(args.spec)
     solved, scene, checks, _ = _prepare(spec)
@@ -244,6 +276,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--why", action="store_true", help="show the derivation report")
     p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("from-image", help="build a design from a reference image")
+    p.add_argument("image", help="image path, data URL or http(s) URL")
+    p.add_argument("--name")
+    p.add_argument("--diameter", type=float, default=40.0,
+                   help="case width in mm (default 40; a photo has no scale bar)")
+    p.add_argument("--max-parts", type=int, default=24,
+                   help="maximum low-relief regions authored from the dial")
+    p.add_argument("-o", "--out", help="write the solved spec JSON")
+    p.add_argument("--build", metavar="DIR",
+                   help="write the full production package to DIR")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_from_image)
 
     p = sub.add_parser("build", help="write the production package")
     p.add_argument("spec")

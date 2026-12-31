@@ -37,6 +37,7 @@ EXPECTED_INTERFACES = frozenset({
     frozenset(("gasket", "dial")),
     frozenset(("dial", "movement")),
     frozenset(("dial", "complication")),
+    frozenset(("dial", "custom")),
     frozenset(("movement", "complication")),
 })
 
@@ -223,7 +224,14 @@ def _point_in_triangle(point, tri) -> bool:
     edge0 = _sub(tri[1], tri[0])
     edge1 = _sub(tri[2], tri[0])
     normal = _cross(edge0, edge1)
-    if math.sqrt(_dot(normal, normal)) < _EPS:
+    length = math.sqrt(_dot(normal, normal))
+    if length < _EPS:
+        return False
+    # Barycentric edge tests are only meaningful in the triangle's plane; a
+    # point off the plane can still project inside the triangle, which would
+    # otherwise report a false contact for meshes that only share an AABB.
+    unit = _scale(normal, 1.0 / length)
+    if abs(_dot(unit, _sub(point, tri[0]))) > 1e-4:
         return False
     for first, second in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
         if _dot(normal, _cross(_sub(second, first), _sub(point, first))) < -_EPS:

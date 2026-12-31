@@ -126,7 +126,7 @@ PRIMITIVE_KINDS = frozenset({
     "box", "disc", "tube", "frustum", "sphere", "torus", "extrude",
     "revolve", "rounded_slab", "gear", "prism", "cylinder", "cone",
     "chamfered_disc", "dome", "lens", "arc_ring", "knurled_disc",
-    "perforated_disc", "sweep_ribbon", "spring",
+    "perforated_disc", "sweep_ribbon", "spring", "loft",
 })
 BOOLEAN_KINDS = frozenset({"union", "difference", "intersection"})
 MODIFIER_KINDS = frozenset({"fillet", "chamfer", "shell", "holes"})
@@ -246,6 +246,140 @@ def _ribbon_outline(path: list[tuple[float, float]], width: float) -> list[tuple
         left.append((x + nx, y + ny))
         right.append((x - nx, y - ny))
     return left + list(reversed(right))
+
+
+def _loft_primitive(cq, params: dict):
+    """Loft a stack of equal-vertex-count sections along the Z axis.
+
+    Each section is either a circle ``{z_mm, radius_mm}`` or a polygon
+    ``{z_mm, points}``.  This is the kernel capability a case band, a tapered
+    lug/end-link or a variable-width bracelet link needs: the primitive mesh
+    kernel can only sweep constant cross-sections, so authored B-rep features
+    use this instead.  Every section must carry the same vertex count so the
+    lofted faces stay deterministic and never twist.
+    """
+    raw = params.get("sections")
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+        raise BRepError("loft.sections needs at least two section objects")
+    if len(raw) > 64:
+        raise BRepError("loft.sections is limited to 64 sections")
+    segments = max(8, min(256, int(_finite(params.get("segments"), 48))))
+    rows: list[tuple[float, list[tuple[float, float]]]] = []
+    for index, section in enumerate(raw):
+        if not isinstance(section, dict):
+            raise BRepError(f"loft.sections[{index}] must be an object")
+        z = _finite(section.get("z_mm"), float("nan"))
+        if not math.isfinite(z):
+            raise BRepError(f"loft.sections[{index}].z_mm must be finite")
+        rotation = math.radians(_finite(section.get("rotation_deg"), 0.0))
+        points: list[tuple[float, float]]
+        if section.get("points") is not None:
+            points = _points(section, "points")
+        else:
+            radius = _require_number(section, "radius_mm")
+            points = _circle_polygon(radius, segments)
+        if rotation:
+            cos_a, sin_a = math.cos(rotation), math.sin(rotation)
+            points = [(x * cos_a - y * sin_a, x * sin_a + y * cos_a)
+                      for x, y in points]
+        cleaned = _clean_profile(points)
+        if len(cleaned) < 3:
+            raise BRepError(f"loft.sections[{index}] needs at least three points")
+        rows.append((z, cleaned))
+    count = len(rows[0][1])
+    for index, (_, points) in enumerate(rows):
+        if len(points) != count:
+            raise BRepError(
+                "loft sections must all have the same vertex count "
+                f"(section 0 has {count}, section {index} has {len(points)})")
+    for index in range(1, len(rows)):
+        if rows[index][0] <= rows[index - 1][0]:
+            raise BRepError("loft sections must have strictly increasing z_mm")
+    workplane = cq.Workplane("XY")
+    previous_z = 0.0
+    for z, points in rows:
+        workplane = workplane.workplane(offset=z - previous_z)
+        workplane = workplane.polyline(points).close()
+        previous_z = z
+    return workplane.loft(ruled=bool(params.get("ruled", False)),
+                          combine=True)
+
+
+def _variable_radii(params: dict, count: int) -> list[float]:
+    """Read a constant or per-edge fillet/chamfer size list."""
+    raw = params.get("radii_mm", params.get("radius_mm"))
+    if raw is None:
+        raise BRepError("feature parameter 'radius_mm' or 'radii_mm' is required")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        values = [float(raw)] * count
+    elif isinstance(raw, (list, tuple)):
+        values = [float(value) for value in raw]
+        if len(values) == 1:
+            values *= count
+        if len(values) != count:
+            raise BRepError(
+                f"fillet radii_mm has {len(values)} values for {count} selected edges")
+    else:
+        raise BRepError("fillet radius_mm/radii_mm must be a number or a list")
+    for value in values:
+        if not math.isfinite(value) or value <= 0:
+            raise BRepError("fillet radii must be positive finite numbers")
+    return values
+
+
+def _variable_fillet(cq, base, params: dict):
+    """Fillet selected edges, allowing a different radius on each edge."""
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet  # noqa: PLC0415
+
+    workplane = base if hasattr(base, "findSolid") else cq.Workplane("XY").newObject([base])
+    solid = workplane.findSolid()
+    edges = _edge_selector(workplane, params.get("edges", "all")).vals()
+    if not edges:
+        raise BRepError("fillet selected no edges")
+    radii = _variable_radii(params, len(edges))
+    builder = BRepFilletAPI_MakeFillet(solid.wrapped)
+    for radius, edge in zip(radii, edges):
+        builder.Add(float(radius), edge.wrapped)
+    # CadQuery's own Solid.fillet never trusts IsDone() here: OpenCascade
+    # returns a valid compound from this builder while IsDone() can stay false.
+    # Fall through to the same shape build and let the caller validate volume.
+    try:
+        result = cq.Solid(builder.Shape())
+    except Exception as exc:  # noqa: BLE001 - surface a useful CAD error
+        raise BRepError(f"variable fillet failed: {exc}") from exc
+    return cq.Workplane("XY").newObject([result.clean()])
+
+
+def _variable_chamfer(cq, base, params: dict):
+    """Chamfer selected edges with an optional per-edge distance."""
+    from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer  # noqa: PLC0415
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE  # noqa: PLC0415
+    from OCP.TopExp import TopExp  # noqa: PLC0415
+    from OCP.TopTools import (  # noqa: PLC0415
+        TopTools_IndexedDataMapOfShapeListOfShape,
+    )
+    from OCP.TopoDS import TopoDS  # noqa: PLC0415
+
+    workplane = base if hasattr(base, "findSolid") else cq.Workplane("XY").newObject([base])
+    solid = workplane.findSolid()
+    edges = _edge_selector(workplane, params.get("edges", "all")).vals()
+    if not edges:
+        raise BRepError("chamfer selected no edges")
+    lengths = _variable_radii(
+        {"radii_mm": params.get("lengths_mm", params.get("length_mm"))}, len(edges))
+    mapping = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(
+        solid.wrapped, TopAbs_EDGE, TopAbs_FACE, mapping)
+    builder = BRepFilletAPI_MakeChamfer(solid.wrapped)
+    for distance, edge in zip(lengths, edges):
+        face = mapping.FindFromKey(edge.wrapped).First()
+        builder.Add(float(distance), float(distance), edge.wrapped,
+                    TopoDS.Face(face))
+    try:
+        result = cq.Solid(builder.Shape())
+    except Exception as exc:  # noqa: BLE001 - surface a useful CAD error
+        raise BRepError(f"variable chamfer failed: {exc}") from exc
+    return cq.Workplane("XY").newObject([result.clean()])
 
 
 def _primitive(cq, kind: str, params: dict):
@@ -414,6 +548,8 @@ def _primitive(cq, kind: str, params: dict):
         width = _require_number(params, "width_mm")
         height = _require_number(params, "height_mm")
         return _workplane_for_prism(cq, _ribbon_outline(path, width), height)
+    if kind == "loft":
+        return _loft_primitive(cq, params)
     if kind == "gear":
         points = _compact_gear_profile(
             int(_require_number(params, "teeth")),
@@ -456,9 +592,13 @@ def _build_one(cq, feature: Feature, built: dict[str, Any]):
         raise BRepError(f"{feature.id}: {kind} needs one built input")
     base = inputs[0]
     if kind == "fillet":
+        if params.get("radii_mm") is not None:
+            return _variable_fillet(cq, base, params)
         radius = _require_number(params, "radius_mm")
         return _edge_selector(base, params.get("edges", "all")).fillet(radius)
     if kind == "chamfer":
+        if params.get("lengths_mm") is not None:
+            return _variable_chamfer(cq, base, params)
         length = _require_number(params, "length_mm")
         return _edge_selector(base, params.get("edges", "all")).chamfer(length)
     if kind == "shell":
@@ -748,6 +888,90 @@ def build_feature_document(document: Any) -> tuple[list["BRepPart"], dict]:
         ))
     return parts, {"features": len(records), "roots": len(parts),
                    "skipped": []}
+
+
+def tessellate_feature_document_mesh(document: Any) -> list[M.Mesh]:
+    """Pure-Python preview tessellation fallback for authored feature roots.
+
+    CadQuery/OCP remains the canonical B-rep kernel.  On installations without
+    that optional dependency the viewport still needs the authored primitives
+    (for example the Speedmaster' lofted lugs and spring bars) so the scene,
+    placement checks and glTF export stay coherent.  This fallback only covers
+    the analytic primitive kinds used by the bundled starters and applies the
+    same scale/rotate/translate transform order as :func:`build_feature_document`.
+    Boolean and modifier graphs still require the real kernel.
+    """
+    if not document:
+        return []
+    issues = [row for row in validate_feature_document(document)
+              if row.get("level") == "error"]
+    if issues:
+        raise BRepDocumentError("; ".join(row["message"] for row in issues))
+    records = {key: normalise_feature_record(raw, index=str(key))
+               for key, raw in document.items()}
+    built: dict[str, M.Mesh] = {}
+    for root in feature_roots(records):
+        record = records[root]
+        kind = record["kind"]
+        params = record["parameters"]
+        if kind == "loft":
+            sections = params.get("sections")
+            if not isinstance(sections, (list, tuple)) or len(sections) < 2:
+                raise BRepError(f"{root}: loft.sections needs at least two sections")
+            rings: list[list[tuple[float, float, float]]] = []
+            for index, section in enumerate(sections):
+                if not isinstance(section, dict):
+                    raise BRepError(f"{root}: loft.sections[{index}] must be an object")
+                z = _finite(section.get("z_mm"), float("nan"))
+                if not math.isfinite(z):
+                    raise BRepError(f"{root}: loft section z_mm must be finite")
+                rotation = math.radians(_finite(section.get("rotation_deg"), 0.0))
+                if section.get("points") is not None:
+                    points = _points(section, "points")
+                else:
+                    radius = _require_number(section, "radius_mm")
+                    points = _circle_polygon(radius, max(8, min(256, int(
+                        _finite(params.get("segments"), 48)))))
+                if rotation:
+                    cos_a, sin_a = math.cos(rotation), math.sin(rotation)
+                    points = [(x * cos_a - y * sin_a, x * sin_a + y * cos_a)
+                              for x, y in points]
+                cleaned = _clean_profile(points)
+                rings.append([(x, y, z) for x, y in cleaned])
+            if any(len(ring) != len(rings[0]) for ring in rings):
+                raise BRepError(f"{root}: loft sections must share a vertex count")
+            if any(rings[i][0][2] <= rings[i - 1][0][2]
+                   for i in range(1, len(rings))):
+                raise BRepError(f"{root}: loft sections must have increasing z_mm")
+            mesh = M.loft_rings(rings, root)
+        elif kind == "disc":
+            radius = _require_number(params, "radius_mm")
+            height = _require_number(params, "height_mm")
+            mesh = M.disc(radius, 0.0, height, segments=48)
+        elif kind == "box":
+            size = params.get("size_mm")
+            if not isinstance(size, (list, tuple)) or len(size) < 3:
+                raise BRepError(f"{root}: box.size_mm needs three values")
+            sx, sy, sz = (float(v) for v in size[:3])
+            mesh = M.box(-sx / 2.0, -sy / 2.0, 0.0, sx / 2.0, sy / 2.0, sz)
+        else:
+            raise BRepError(f"{root}: kind {kind!r} needs the CadQuery kernel")
+        transform = record["transform"]
+        sx, sy, sz = (float(v) for v in transform["scale"])
+        if abs(sx - 1.0) > 1e-9 or abs(sy - 1.0) > 1e-9 or abs(sz - 1.0) > 1e-9:
+            mesh.verts = [(x * sx, y * sy, z * sz) for x, y, z in mesh.verts]
+        for axis, degrees in zip(("x", "y", "z"),
+                                 transform["rotation_deg"]):
+            if abs(float(degrees)) > 1e-9:
+                mesh.rotated(axis, float(degrees))
+        dx, dy, dz = (float(v) for v in transform["position_mm"])
+        mesh.translated(dx, dy, dz)
+        mesh.name = root
+        mesh.role = record["role"]
+        mesh.material = record["material"]
+        mesh.color = record["color"] or "#b9c2cc"
+        built[root] = M.ensure_outward(mesh)
+    return [built[root] for root in feature_roots(records)]
 
 
 def tessellate_solid(solid, name: str, *, tolerance: float = 0.08,

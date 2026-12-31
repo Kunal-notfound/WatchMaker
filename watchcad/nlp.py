@@ -507,7 +507,7 @@ case.bezel plain|dive|coin-edge|fluted; case.crown_diameter_mm 3.5-9;
 dial.diameter_mm 20-42; dial.color free string; dial.finish matte|sunburst|guilloche|lacquered|sandblasted;
 dial.index_style printed|applied batons|applied numerals|roman numerals|no indices;
 dial.lume boolean; dial.date_window boolean; dial.small_seconds boolean; dial.logo_text string;
-hands.style baton|leaf|dauphine|syringe|skeleton; hands.material polished steel|gold|blued steel|lume-filled;
+hands.style baton|leaf|dauphine|syringe|skeleton; hands.material polished steel|gold|blued steel|lume-filled|white lacquer;
 movement.kind mechanical|quartz; movement.winding automatic|manual;
 movement.beat_rate_bph 14400-36000; movement.power_reserve_h 8-200;
 movement.jewels 0-80; movement.base_calibre string; movement.complications object;

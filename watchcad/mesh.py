@@ -37,6 +37,11 @@ class Mesh:
     role: str = "part"
     meta: dict = field(default_factory=dict)
     normals: list[Vec] | None = None
+    # Explicit per-vertex UVs for authored reference reliefs.  None keeps the
+    # deterministic planar/cylindrical projection computed in _uv_coords.
+    uvs: list[tuple[float, float]] | None = None
+    # Optional embedded image map: {"png": bytes, "mime": ..., "mode": ...}
+    texture: dict | None = None
 
     # -- transforms -------------------------------------------------------
     def translated(self, dx=0.0, dy=0.0, dz=0.0) -> "Mesh":
@@ -104,7 +109,9 @@ class Mesh:
     def copy(self) -> "Mesh":
         return Mesh(self.name, list(self.verts), list(self.faces), self.color,
                     self.material, self.role, dict(self.meta),
-                    None if self.normals is None else list(self.normals))
+                    None if self.normals is None else list(self.normals),
+                    None if self.uvs is None else list(self.uvs),
+                    None if self.texture is None else dict(self.texture))
 
     # -- queries ----------------------------------------------------------
     def bounds(self) -> dict:
@@ -328,6 +335,131 @@ def _centroid(poly: list[tuple[float, float]]) -> tuple[float, float]:
         xs, ys = zip(*poly)
         return sum(xs) / len(xs), sum(ys) / len(ys)
     return cx / (3 * area), cy / (3 * area)
+
+
+def _closed_face_strip(rings: list[list[tuple[float, float, float]]],
+                       width: int) -> list[tuple[int, int, int]]:
+    """Connect corresponding vertices of consecutive closed rings."""
+    faces: list[tuple[int, int, int]] = []
+    for lower, upper in zip(rings, rings[1:]):
+        for index in range(width):
+            a = lower[index]
+            b = lower[(index + 1) % width]
+            c = upper[(index + 1) % width]
+            d = upper[index]
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+    return faces
+
+
+def loft_rings(rings: list[list[tuple[float, float, float]]],
+               name: str = "loft", *, caps: bool = True) -> Mesh:
+    """Loft through closed rings with the same vertex count.
+
+    Every ring is assumed to be ordered counter-clockwise seen from +Z and to
+    lie at a single Z height (the helper does not require that, but the cap
+    winding does).  This is the mesh equivalent of a ruled/lofted solid: it is
+    exact for all of the case silhouettes used by WatchCAD and keeps the vertex
+    count deterministic at every render preset.
+    """
+    if len(rings) < 2:
+        raise MeshValidationError("a loft needs at least two rings")
+    width = len(rings[0])
+    if width < 3 or any(len(ring) != width for ring in rings):
+        raise MeshValidationError("loft rings must share a vertex count >= 3")
+    verts: list[tuple[float, float, float]] = []
+    index_rings: list[list[int]] = []
+    for ring in rings:
+        ids = []
+        for x, y, z in ring:
+            ids.append(len(verts))
+            verts.append((float(x), float(y), float(z)))
+        index_rings.append(ids)
+    faces = _closed_face_strip(index_rings, width)
+    if caps:
+        # Bottom cap faces -Z, top cap faces +Z.  Both fans use the ring
+        # centroid, which is inside every star-shaped case outline used here.
+        bottom = rings[0]
+        top = rings[-1]
+        cx = sum(point[0] for point in bottom) / width
+        cy = sum(point[1] for point in bottom) / width
+        bottom_centre = len(verts)
+        verts.append((cx, cy, bottom[0][2]))
+        for index in range(width):
+            faces.append((bottom_centre, index_rings[0][(index + 1) % width],
+                          index_rings[0][index]))
+        cx = sum(point[0] for point in top) / width
+        cy = sum(point[1] for point in top) / width
+        top_centre = len(verts)
+        verts.append((cx, cy, top[0][2]))
+        for index in range(width):
+            faces.append((top_centre, index_rings[-1][index],
+                          index_rings[-1][(index + 1) % width]))
+    return ensure_outward(Mesh(name, verts, faces))
+
+
+def annular_loft(sections: list[tuple[list[tuple[float, float]],
+                                      list[tuple[float, float]], float]],
+                 name: str = "annular_loft") -> Mesh:
+    """Loft a hollow ring between a moving outer and inner outline.
+
+    ``sections`` is ``[(outer_points, inner_points, z), ...]``.  Both point
+    loops must share a vertex count and be ordered counter-clockwise.  The
+    result is closed: outer wall, inner wall, and top/bottom annulus caps.
+    Case bands, bezels, rehauts and gaskets can all use this one primitive.
+    """
+    if len(sections) < 2:
+        raise MeshValidationError("an annular loft needs at least two sections")
+    width = len(sections[0][0])
+    if width < 3:
+        raise MeshValidationError("annular outlines need at least three points")
+    for outer, inner, z in sections:
+        if len(outer) != width or len(inner) != width:
+            raise MeshValidationError("annular sections must share a point count")
+        if not math.isfinite(float(z)):
+            raise MeshValidationError("annular section z must be finite")
+    verts: list[tuple[float, float, float]] = []
+    outer_ids: list[list[int]] = []
+    inner_ids: list[list[int]] = []
+    for outer, inner, z in sections:
+        outer_row, inner_row = [], []
+        for x, y in outer:
+            outer_row.append(len(verts))
+            verts.append((float(x), float(y), float(z)))
+        for x, y in inner:
+            inner_row.append(len(verts))
+            verts.append((float(x), float(y), float(z)))
+        outer_ids.append(outer_row)
+        inner_ids.append(inner_row)
+    faces = _closed_face_strip(outer_ids, width)
+    # The inner wall must face inward, so reverse the winding.
+    for lower, upper in zip(inner_ids, inner_ids[1:]):
+        for index in range(width):
+            a = lower[index]
+            b = lower[(index + 1) % width]
+            c = upper[(index + 1) % width]
+            d = upper[index]
+            faces.append((a, c, b))
+            faces.append((a, d, c))
+    # Bottom annulus (-Z).
+    first_outer, first_inner = outer_ids[0], inner_ids[0]
+    for index in range(width):
+        o0 = first_outer[index]
+        o1 = first_outer[(index + 1) % width]
+        i0 = first_inner[index]
+        i1 = first_inner[(index + 1) % width]
+        faces.append((o0, i0, i1))
+        faces.append((o0, i1, o1))
+    # Top annulus (+Z).
+    last_outer, last_inner = outer_ids[-1], inner_ids[-1]
+    for index in range(width):
+        o0 = last_outer[index]
+        o1 = last_outer[(index + 1) % width]
+        i0 = last_inner[index]
+        i1 = last_inner[(index + 1) % width]
+        faces.append((o0, i1, i0))
+        faces.append((o0, o1, i1))
+    return ensure_outward(Mesh(name, verts, faces))
 
 
 def extrude(poly: list[tuple[float, float]], z0: float, z1: float,
@@ -767,7 +899,9 @@ def split_creases(m: Mesh, angle_deg: float = CREASE_ANGLE_DEG) -> Mesh:
     """
     if not m.faces or not m.verts:
         return Mesh(m.name, list(m.verts), list(m.faces), m.color, m.material,
-                    m.role, dict(m.meta), vertex_normals(m))
+                    m.role, dict(m.meta), vertex_normals(m),
+                    None if m.uvs is None else list(m.uvs),
+                    None if m.texture is None else dict(m.texture))
     limit = math.cos(math.radians(max(1.0, min(89.0, angle_deg))))
     raw = [_face_normal_raw(m, face) for face in m.faces]
     incident: dict[int, list[int]] = {}
@@ -805,6 +939,9 @@ def split_creases(m: Mesh, angle_deg: float = CREASE_ANGLE_DEG) -> Mesh:
 
     new_verts = list(m.verts)
     normals: list[Vec] = [(0.0, 0.0, 1.0) for _ in m.verts]
+    custom_uvs = (m.uvs is not None and len(m.uvs) == len(m.verts))
+    new_uvs: list[tuple[float, float]] | None = (
+        list(m.uvs) if custom_uvs else None)  # type: ignore[arg-type]
     copies: dict[tuple[int, int], int] = {}
     new_faces: list[tuple[int, int, int]] = []
     for face_index, face in enumerate(m.faces):
@@ -820,12 +957,15 @@ def split_creases(m: Mesh, angle_deg: float = CREASE_ANGLE_DEG) -> Mesh:
                 target = len(new_verts)
                 copies[key] = target
                 new_verts.append(m.verts[vertex])
+                if new_uvs is not None and m.uvs is not None:
+                    new_uvs.append(m.uvs[vertex])
                 normals.append((0.0, 0.0, 1.0))
             normals[target] = cluster_normals.get(key, _unit(raw[face_index]))
             remapped.append(target)
         new_faces.append(tuple(remapped))  # type: ignore[arg-type]
     return Mesh(m.name, new_verts, new_faces, m.color, m.material, m.role,
-                dict(m.meta), normals)
+                dict(m.meta), normals, new_uvs,
+                None if m.texture is None else dict(m.texture))
 
 
 def validate_mesh(m: Mesh) -> list[dict]:
@@ -868,6 +1008,8 @@ def validate_mesh(m: Mesh) -> list[dict]:
             if abs(length - 1.0) > 1e-3:
                 add("invalid_normal", "normal is not unit length", index=index,
                     length=round(length, 4))
+    if m.uvs is not None and len(m.uvs) != len(m.verts):
+        add("uv_count", "UV count does not match vertex count")
     uvs = _uv_coords(m)
     for index, pair in enumerate(uvs):
         if len(pair) != 2 or not all(math.isfinite(float(c)) for c in pair):
@@ -909,13 +1051,17 @@ def _uv_coords(m: Mesh) -> list[tuple[float, float]]:
     """
     if not m.verts:
         return [(0.0, 0.0)]
+    if m.uvs is not None and len(m.uvs) == len(m.verts):
+        return [(float(u), float(v)) for u, v in m.uvs]
     xs = [v[0] for v in m.verts]
     ys = [v[1] for v in m.verts]
     zs = [v[2] for v in m.verts]
     xmin, xmax = min(xs), max(xs)
     ymin, ymax = min(ys), max(ys)
     zmin, zmax = min(zs), max(zs)
-    if m.role in ("dial", "hand", "crystal", "complication", "gasket"):
+    planar = (m.role in ("dial", "hand", "crystal", "complication", "gasket")
+              or str(m.meta.get("uv_projection") or "") == "planar")
+    if planar:
         w = max(1e-6, xmax - xmin)
         h = max(1e-6, ymax - ymin)
         return [((x - xmin) / w, (y - ymin) / h) for x, y, _ in m.verts]
@@ -963,14 +1109,20 @@ def to_gltf(meshes: list[Mesh], name: str = "watch",
     views: list[dict] = []
     accessors: list[dict] = []
     materials, nodes, gl_meshes = [], [], []
+    images: list[dict] = []
+    textures: list[dict] = []
+    texture_by_sha: dict[str, int] = {}
     byte_offset = 0
 
-    def add_view(data: bytes, target: int) -> int:
+    def add_view(data: bytes, target: int | None = None) -> int:
         nonlocal byte_offset
         pad = (-len(data)) % 4
         chunks.append(data + b"\0" * pad)
-        views.append({"buffer": 0, "byteOffset": byte_offset,
-                      "byteLength": len(data), "target": target})
+        view = {"buffer": 0, "byteOffset": byte_offset,
+                "byteLength": len(data)}
+        if target is not None:
+            view["target"] = target
+        views.append(view)
         byte_offset += len(data) + pad
         return len(views) - 1
 
@@ -1033,6 +1185,48 @@ def to_gltf(meshes: list[Mesh], name: str = "watch",
                 "provenance": surface["provenance"],
             },
         }
+        art = str(m.meta.get("dial_art") or "")
+        if art:
+            material["extras"]["dial_art"] = art
+        series = str(m.meta.get("visual_series") or "")
+        if series:
+            material["extras"]["visual_series"] = series
+        image_map = getattr(m, "texture", None)
+        if isinstance(image_map, dict) and image_map.get("png"):
+            png_blob = bytes(image_map["png"])
+            digest = hashlib.sha256(png_blob).hexdigest()
+            texture_index = texture_by_sha.get(digest)
+            if texture_index is None:
+                image_view = add_view(png_blob, None)
+                images.append({
+                    "name": str(image_map.get("name") or f"{m.name}_texture"),
+                    "mimeType": str(image_map.get("mime") or "image/png"),
+                    "bufferView": image_view,
+                })
+                textures.append({
+                    "source": len(images) - 1,
+                    "sampler": 0,
+                    "name": str(image_map.get("name") or f"{m.name}_texture"),
+                })
+                texture_index = len(textures) - 1
+                texture_by_sha[digest] = texture_index
+            material["pbrMetallicRoughness"]["baseColorTexture"] = {
+                "index": texture_index, "texCoord": 0}
+            # The embedded image carries the reference palette.  Keep the
+            # part colour in baseColorFactor as well: the viewer converts it
+            # to a light tint so a live dial.colour edit still reaches the
+            # relief instead of being discarded.
+            alpha_mode = str(image_map.get("mode") or "MASK").upper()
+            cutoff_value = round(float(image_map.get("alpha_cutoff", 0.45)), 4)
+            if alpha_mode in ("MASK", "BLEND", "OPAQUE"):
+                material["alphaMode"] = alpha_mode
+            if alpha_mode == "MASK":
+                material["alphaCutoff"] = cutoff_value
+            material["extras"]["texture_mode"] = alpha_mode
+            material["extras"]["alpha_mode"] = alpha_mode
+            material["extras"]["alpha_cutoff"] = cutoff_value
+            material["extras"]["texture_sha256"] = digest
+            material["extras"]["texture_png"] = True
         if m.role == "crystal" or float(surface["transmission"]) > 0.0:
             material["alphaMode"] = "BLEND"
             material["doubleSided"] = True
@@ -1058,7 +1252,7 @@ def to_gltf(meshes: list[Mesh], name: str = "watch",
                       "extras": node_extras})
 
     buf = b"".join(chunks)
-    return {
+    document = {
         "asset": {"version": "2.0", "generator": "watchcad",
                   "extras": dict(extras or {})},
         "scene": 0,
@@ -1071,6 +1265,14 @@ def to_gltf(meshes: list[Mesh], name: str = "watch",
         "bufferViews": views,
         "accessors": accessors,
     }
+    if images:
+        document["images"] = images
+        document["textures"] = textures
+        document["samplers"] = [{
+            "magFilter": 9729, "minFilter": 9987,
+            "wrapS": 33071, "wrapT": 33071,
+        }]
+    return document
 
 
 def to_glb(meshes: list[Mesh], name: str = "watch",
@@ -1095,12 +1297,39 @@ def to_glb(meshes: list[Mesh], name: str = "watch",
     return header + json_chunk + bin_chunk
 
 
+_NAMED_RGB = {
+    "black": "#14171c", "white": "#e9e6dd", "ivory": "#efe7d0",
+    "green": "#204436", "olive": "#4d5a34", "teal": "#1f5c5c",
+    "blue": "#1c3f6e", "navy": "#16243d", "red": "#7a2126",
+    "orange": "#b5652b", "yellow": "#d8bd6a", "gold": "#e0c068",
+    "brown": "#5b4032", "tan": "#b08a5e", "beige": "#d9c9a8",
+    "grey": "#6a7078", "gray": "#6a7078", "silver": "#c6c8cb",
+    "steel": "#c9ced6", "champagne": "#d8c49a", "salmon": "#c98d72",
+    "cream": "#efe5bd", "bronze": "#b08d57", "rose": "#d9a08a",
+    "burgundy": "#5e2330", "purple": "#4a2f63",
+}
+
+
 def _hex_rgb(color: str) -> list[float]:
-    """Convert an sRGB hex colour to the linear values glTF requires."""
-    color = color.lstrip("#")
-    if len(color) != 6:
-        return [0.7, 0.7, 0.7]
-    return [_srgb_to_linear(int(color[i:i + 2], 16) / 255.0)
+    """Convert an sRGB colour (hex name or CSS name) to linear glTF values."""
+    text = str(color or "").strip()
+    if text.startswith("#"):
+        text = text[1:]
+    low = text.lower()
+    if not (len(text) in (3, 6)
+            and all(c in "0123456789abcdefABCDEF" for c in text)):
+        named = _NAMED_RGB.get(low)
+        if named is None:
+            for key, value in _NAMED_RGB.items():
+                if key in low:
+                    named = value
+                    break
+        if named is None:
+            return [0.7, 0.7, 0.7]
+        text = named.lstrip("#")
+    if len(text) == 3:
+        text = "".join(c * 2 for c in text)
+    return [_srgb_to_linear(int(text[i:i + 2], 16) / 255.0)
             for i in (0, 2, 4)]
 
 

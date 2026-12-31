@@ -282,11 +282,21 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
         if box["min"][0] < d / 2 - 0.4 or abs((box["min"][1] + box["max"][1]) / 2) > 4.0:
             position_errors.append("crown is not on the 3 o'clock side")
     if int(spec.get("case.lug_count") or 4) >= 4:
+        raw_outline = spec.get("case.outline")
+        outline_points = (raw_outline.get("points")
+                          if isinstance(raw_outline, dict) else raw_outline)
+        integrated = (isinstance(outline_points, (list, tuple))
+                      and len(outline_points) >= 8
+                      and str(spec.get("strap.material") or "") == "steel bracelet")
+        # Authored B-rep lugs use ``lug`` plus ``lug_2``/``lug_3``/``lug_4``;
+        # the mesh builder uses ``lug`` plus ``lug_root``.  Accept both so the
+        # placement check works whichever kernel owns the lug geometry.  An
+        # integrated bracelet case has no separate spring-bar lugs at all.
         lug_boxes = [part.bounds() for part in parts
-                     if part.name in ("lug", "lug_root")]
-        if not lug_boxes:
+                     if part.name == "lug" or part.name.startswith("lug_")]
+        if not lug_boxes and not integrated:
             position_errors.append("lug geometry missing")
-        else:
+        elif lug_boxes:
             if min(box["min"][1] for box in lug_boxes) > -d / 2:
                 position_errors.append("no lug on the 12 o'clock side")
             if max(box["max"][1] for box in lug_boxes) < d / 2:
@@ -346,8 +356,18 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
     ref_errors = []
     dome = float(spec.get("case.crystal_dome_height_mm") or 0)
     crystal_h = float(spec.get("case.crystal_thickness_mm") or 0)
-    if spec.get("case.crystal_type") == "domed" and dome > crystal_h + 0.01:
-        ref_errors.append(f"dome {dome:.2f} mm exceeds crystal thickness {crystal_h:.2f} mm")
+    tall_dome = bool(stack.get("crystal_dome_sphere_radius_mm"))
+    if spec.get("case.crystal_type") == "domed" and not tall_dome:
+        if dome > crystal_h + 0.01:
+            ref_errors.append(f"dome {dome:.2f} mm exceeds crystal thickness {crystal_h:.2f} mm")
+    elif spec.get("case.crystal_type") == "domed" and tall_dome:
+        # A meniscus dome may rise several millimetres above the bezel rim
+        # while the crystal wall itself is thin; check it still closes below
+        # the case top and leaves a bezel rim.
+        if dome >= t - 0.5:
+            ref_errors.append(f"dome {dome:.2f} mm leaves no metal case rim")
+        if tall_dome and float(stack.get("z_crystal_bottom", t)) >= t - 0.2:
+            ref_errors.append("crystal inner apex has no wall thickness")
     dial_d = float(spec.get("dial.diameter_mm") or 0)
     if dial_d >= d - 0.4:
         ref_errors.append(f"dial {dial_d:.1f} mm leaves no case wall")
@@ -356,12 +376,14 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
         ref_errors.append(f"movement {mv_w:.1f} mm leaves no case wall")
     fix = None
     if ref_errors:
-        if dome > crystal_h + 0.01:
+        if spec.get("case.crystal_type") == "domed" and not tall_dome and dome > crystal_h + 0.01:
             fix = {"path": "case.crystal_dome_height_mm", "value": round(crystal_h, 2)}
         elif dial_d >= d - 0.4:
             fix = {"path": "case.diameter_mm", "value": round(dial_d + 4.2, 1)}
-        else:
+        elif mv_w >= d - 0.4:
             fix = {"path": "case.diameter_mm", "value": round(mv_w + 6.0, 1)}
+        else:
+            fix = {"path": "case.crystal_dome_height_mm", "value": round(max(0.5, t - 1.2), 2)}
     out.append(check("geometry.cross_references", "geometry",
                      "Dial, crystal and movement references agree", not ref_errors,
                      "calculated", "references consistent" if not ref_errors
@@ -370,7 +392,11 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
     # --- assembly-structure invariants -------------------------------------
     crystal_bottom = crystal.bounds()["min"][2] if crystal is not None else float(
         stack.get("z_crystal_bottom", t))
+    dome_r = float(stack.get("crystal_dome_sphere_radius_mm") or 0.0)
+    dome_cz = float(stack.get("crystal_dome_sphere_center_z_mm") or 0.0)
+    min_gap = 0.05
     crystal_conflicts = []
+    min_seen = None
     for part in parts:
         if part.role not in ("movement", "complication", "hand", "dial", "custom"):
             continue
@@ -378,15 +404,40 @@ def _scene_checks(spec: Spec, scene: dict, stack: dict) -> list[dict]:
             continue  # an explicit above-crystal presentation enclosure
         if part.name.startswith("rehaut"):
             continue  # the dial rehaut is the crystal's retaining shoulder
-        box = part.bounds()
-        if box["max"][2] > crystal_bottom - 0.05:
-            crystal_conflicts.append(
-                f"{part.name} reaches z={box['max'][2]:.2f} mm")
+        if dome_r > 0.0:
+            # Check every vertex against the spherical inner cap at its own
+            # radius; the clearance is smallest near the bezel rim.
+            worst = None
+            worst_xyz = None
+            for x, y, z in part.verts:
+                r = math.hypot(x, y)
+                if r >= dome_r:
+                    gap = -1e9
+                else:
+                    surface = dome_cz + math.sqrt(dome_r * dome_r - r * r)
+                    gap = surface - z
+                if worst is None or gap < worst:
+                    worst = gap
+                    worst_xyz = (r, z)
+            if worst is not None:
+                min_seen = worst if min_seen is None else min(min_seen, worst)
+                if worst < min_gap - 1e-9:
+                    crystal_conflicts.append(
+                        f"{part.name} reaches z={worst_xyz[1]:.2f} mm at r={worst_xyz[0]:.1f} "
+                        f"(gap {worst:.2f} mm)")
+        else:
+            box = part.bounds()
+            if box["max"][2] > crystal_bottom - min_gap:
+                crystal_conflicts.append(
+                    f"{part.name} reaches z={box['max'][2]:.2f} mm")
+    clearance_text = (
+        f"spherical crystal underside with a {min_gap:.2f} mm minimum gap "
+        f"(closest {min_seen:.2f} mm)" if dome_r > 0.0 and min_seen is not None
+        else f"{crystal_bottom:.2f} mm crystal underside with a {min_gap:.2f} mm minimum gap")
     out.append(check("geometry.crystal_clearance", "geometry",
                      "Movement, complications, dial and hands clear the sapphire",
                      not crystal_conflicts, "calculated",
-                     f"{crystal_bottom:.2f} mm crystal underside with a 0.05 mm minimum gap"
-                     if not crystal_conflicts else "; ".join(crystal_conflicts[:6]),
+                     clearance_text if not crystal_conflicts else "; ".join(crystal_conflicts[:6]),
                      fix=None if not crystal_conflicts else
                      {"message": "lower the offending part or add a designed above-crystal enclosure"}))
 

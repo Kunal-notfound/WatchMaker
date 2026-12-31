@@ -521,6 +521,10 @@ async function boot() {
     });
   }
   $("#btnVariations").addEventListener("click", generateVariations);
+  $("#btnAppearanceAnalyse")?.addEventListener("click", analyseAppearanceReference);
+  $("#btnAppearanceApply")?.addEventListener("click", applyAppearanceProposal);
+  $("#btnImageBuild")?.addEventListener("click", convertReferenceImage);
+  $("#btnImageBuildApply")?.addEventListener("click", loadImageBuildDesign);
   $("#btnDesignPrompt").addEventListener("click", describeFromReference);
   $("#btnDesignRef").addEventListener("click", () => $("#designReference").click());
   $("#designReference").addEventListener("change", (event) => {
@@ -738,17 +742,24 @@ async function boot() {
     try {
       const seeded = window.localStorage?.getItem("watchcad.seed-vantara");
       const name = state.spec?.data?.meta?.name || "";
-      if (document.body && !seeded && !/vantara/i.test(name)) {
-        const flagship = await api("/api/reset", {
-          starter: "jacob-opera-vantara",
-        });
-        if (flagship?.spec) {
-          STATE = flagship;
-          rememberSession(flagship.session?.session_id || currentSession());
-          appliedRevision = Number(flagship.revision || 0) || appliedRevision;
-          window.localStorage?.setItem("watchcad.seed-vantara", "1");
-          LIBRARY.loaded = false;
+      if (document.body && !seeded) {
+        let migrated = /vantara/i.test(name);
+        if (!migrated) {
+          const flagship = await api("/api/reset", {
+            starter: "jacob-opera-vantara",
+          });
+          if (flagship?.spec) {
+            STATE = flagship;
+            rememberSession(flagship.session?.session_id || currentSession());
+            appliedRevision = Number(flagship.revision || 0) || appliedRevision;
+            LIBRARY.loaded = false;
+            migrated = true;
+          }
         }
+        // Record the migration even when the server default was already the
+        // flagship.  Otherwise the flag is never written and every later
+        // reload of another starter is forced back to Vantara.
+        if (migrated) window.localStorage?.setItem("watchcad.seed-vantara", "1");
       }
     } catch { /* a read-only harness keeps the server default */ }
     IDEAS = Object.fromEntries((schema.ideas || []).map((item) => [item.id, item.prompt]));
@@ -969,56 +980,55 @@ function engineeringStatus(value) {
 async function loadEngineeringViews(name = "all") {
   const targets = name === "all" ? ENGINEERING_VIEWS : [name];
   const jobs = [];
-  const session = currentSession();
-  if (targets.includes("assembly") && !ENGINEERING.assembly) {
+  if (targets.includes("assembly") && !ENGINEERING.assembly
+      && !ENGINEERING.loading.assembly) {
     ENGINEERING.loading.assembly = true;
     jobs.push(api(withSession("/api/engineering/assembly"))
-      .then((data) => { ENGINEERING.assembly = data; })
-      .catch((error) => { ENGINEERING.error.assembly = error.message; })
+      .then((data) => { ENGINEERING.assembly = data; renderAssembly(); })
+      .catch((error) => { ENGINEERING.error.assembly = error.message; renderAssembly(); })
       .finally(() => { ENGINEERING.loading.assembly = false; }));
   }
   if (targets.includes("clearance")) {
-    if (!ENGINEERING.interference) {
+    if (!ENGINEERING.interference && !ENGINEERING.loading.interference) {
       ENGINEERING.loading.interference = true;
       jobs.push(api("/api/engineering/interference", {
         clearance_mm: ENGINEERING.clearanceMm,
         include_expected: ENGINEERING.includeExpected,
-      }).then((data) => { ENGINEERING.interference = data.report || null; })
-        .catch((error) => { ENGINEERING.error.interference = error.message; })
+      }).then((data) => { ENGINEERING.interference = data.report || null; renderClearance(); })
+        .catch((error) => { ENGINEERING.error.interference = error.message; renderClearance(); })
         .finally(() => { ENGINEERING.loading.interference = false; }));
     }
-    if (!ENGINEERING.swept) {
+    if (!ENGINEERING.swept && !ENGINEERING.loading.swept) {
       ENGINEERING.loading.swept = true;
       jobs.push(api("/api/engineering/swept", {
         clearance_mm: ENGINEERING.clearanceMm,
         angles_deg: [0, 45, 90, 135, 180, 225, 270, 315],
-      }).then((data) => { ENGINEERING.swept = data.report || null; })
-        .catch((error) => { ENGINEERING.error.swept = error.message; })
+      }).then((data) => { ENGINEERING.swept = data.report || null; renderClearance(); })
+        .catch((error) => { ENGINEERING.error.swept = error.message; renderClearance(); })
         .finally(() => { ENGINEERING.loading.swept = false; }));
     }
-    if (!ENGINEERING.tolerances) {
+    if (!ENGINEERING.tolerances && !ENGINEERING.loading.tolerances) {
       ENGINEERING.loading.tolerances = true;
       jobs.push(api(withSession("/api/engineering/tolerances"))
-        .then((data) => { ENGINEERING.tolerances = data; })
-        .catch((error) => { ENGINEERING.error.tolerances = error.message; })
+        .then((data) => { ENGINEERING.tolerances = data; renderClearance(); })
+        .catch((error) => { ENGINEERING.error.tolerances = error.message; renderClearance(); })
         .finally(() => { ENGINEERING.loading.tolerances = false; }));
     }
   }
   if (targets.includes("readiness")) {
-    if (!ENGINEERING.readiness) {
+    if (!ENGINEERING.readiness && !ENGINEERING.loading.readiness) {
       ENGINEERING.loading.readiness = true;
       jobs.push(api(withSession("/api/engineering/readiness"))
-        .then((data) => { ENGINEERING.readiness = data.readiness || null; })
-        .catch((error) => { ENGINEERING.error.readiness = error.message; })
+        .then((data) => { ENGINEERING.readiness = data.readiness || null; renderReadiness(); })
+        .catch((error) => { ENGINEERING.error.readiness = error.message; renderReadiness(); })
         .finally(() => { ENGINEERING.loading.readiness = false; }));
     }
     if (!ENGINEERING.reports) {
       jobs.push(api(withSession("/api/engineering/reports?kind=manual_approval"))
-        .then((data) => { ENGINEERING.reports = data.reports || []; })
+        .then((data) => { ENGINEERING.reports = data.reports || []; renderReadiness(); })
         .catch(() => { ENGINEERING.reports = []; }));
     }
   }
-  if (!session) return;
   await Promise.all(jobs);
   renderEngineeringViews();
 }
@@ -1659,6 +1669,262 @@ function onDesignChange(event) {
   setField(path, value);
 }
 
+const APPEARANCE = { busy: false, proposal: null, report: null, analysis: null, imageDataUrl: "" };
+const IMAGE_BUILD = { busy: false, picked: null, result: null };
+
+function setAppearanceStatus(text, tone = "") {
+  const node = $("#appearanceStatus");
+  if (!node) return;
+  node.textContent = text;
+  node.dataset.tone = tone;
+}
+
+function renderAppearanceProposal() {
+  const box = $("#appearancePatches");
+  const preview = $("#appearancePreview");
+  const apply = $("#btnAppearanceApply");
+  const proposal = APPEARANCE.proposal;
+  const analysis = APPEARANCE.analysis;
+  if (preview) {
+    if (!analysis) { preview.innerHTML = ""; }
+    else {
+      const caseHex = analysis?.case?.hex || "#888";
+      const dialHex = analysis?.dial?.hex || "#333";
+      const strapHex = analysis?.strap?.hex || "#333";
+      const shape = analysis?.subject?.shape || "unknown";
+      const conf = Math.round((Number(analysis?.confidence || 0) * 100));
+      preview.innerHTML = `<div class="appearance-swatches" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0;">
+        <span style="display:inline-flex;align-items:center;gap:6px;"><i style="width:18px;height:18px;border-radius:4px;border:1px solid #555;background:${esc(caseHex)};display:inline-block"></i><small>case ${esc(caseHex)}</small></span>
+        <span style="display:inline-flex;align-items:center;gap:6px;"><i style="width:18px;height:18px;border-radius:4px;border:1px solid #555;background:${esc(dialHex)};display:inline-block"></i><small>dial ${esc(dialHex)}</small></span>
+        <span style="display:inline-flex;align-items:center;gap:6px;"><i style="width:18px;height:18px;border-radius:4px;border:1px solid #555;background:${esc(strapHex)};display:inline-block"></i><small>strap ${esc(strapHex)}</small></span>
+        <small>shape: ${esc(shape)} · confidence ${conf}%</small>
+      </div>`;
+    }
+  }
+  if (!box) return;
+  const patches = proposal?.patches || [];
+  if (!patches.length) {
+    box.innerHTML = analysis ? `<div class="empty-note">No appearance patches proposed. The reference may be ambiguous.</div>` : "";
+    if (apply) apply.disabled = true;
+    return;
+  }
+  box.innerHTML = patches.map((patch) => {
+    const id = esc(String(patch.id || ""));
+    const changed = patch.changed === false ? " (already matches)" : "";
+    const conf = Math.round(Number(patch.confidence || 0) * 100);
+    const value = String(patch.value ?? "");
+    const swatch = /^#[0-9a-f]{6}$/i.test(value)
+      ? `<i style="width:14px;height:14px;border-radius:3px;border:1px solid #555;background:${esc(value)};display:inline-block;vertical-align:middle;margin-right:6px"></i>`
+      : "";
+    return `<label class="intel-check" style="display:flex;gap:8px;align-items:flex-start;margin:6px 0;">
+      <input type="checkbox" data-appearance-patch="${id}" ${patch.changed === false ? "" : "checked"}>
+      <span><b>${esc(String(patch.path || ""))}</b> → ${swatch}<code>${esc(value)}</code>${changed}<br><small>${esc(String(patch.evidence || ""))} · ${conf}% ${esc(String(patch.accuracy_status || ""))}</small></span>
+    </label>`;
+  }).join("");
+  if (apply) apply.disabled = false;
+}
+
+
+async function downscaleDataUrl(dataUrl, maxSide = 1024, quality = 0.86) {
+  // Keep request bodies small; the analyser only needs visible colour/silhouette.
+  const img = await new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Could not load image for downscale"));
+    image.src = dataUrl;
+  });
+  const w = img.naturalWidth || img.width || 1;
+  const h = img.naturalHeight || img.height || 1;
+  const scale = Math.min(1, maxSide / Math.max(w, h));
+  if (scale >= 1) return dataUrl;
+  const tw = Math.max(1, Math.round(w * scale));
+  const th = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = tw;
+  canvas.height = th;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return dataUrl;
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, tw, th);
+  ctx.drawImage(img, 0, 0, tw, th);
+  return canvas.toDataURL("image/jpeg", quality);
+}
+
+async function pickAppearanceImageDataUrl() {
+  // Prefer the selected stored reference, then first reference with an asset.
+  const refs = REFERENCE.items || [];
+  const selected = refs.find((r) => r.id === REFERENCE.selected && r.asset_id)
+    || refs.find((r) => r.asset_id);
+  if (selected?.id) {
+    try {
+      const response = await fetch(referenceAssetUrl(selected.id), {
+        headers: { "X-WatchCAD-Session": currentSession() },
+      });
+      if (response.ok) {
+        const blob = await response.blob();
+        const raw = await readFileAsDataUrl(blob);
+        return { dataUrl: await downscaleDataUrl(raw), referenceId: selected.id, name: selected.title || "reference" };
+      }
+    } catch (_) { /* fall through to upload */ }
+  }
+  // Fall back to file picker.
+  const file = await new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.onchange = () => resolve(input.files?.[0] || null);
+    input.click();
+  });
+  if (!file) return null;
+  const raw = await readFileAsDataUrl(file);
+  return { dataUrl: await downscaleDataUrl(raw), referenceId: "", name: file.name || "upload" };
+}
+
+async function analyseAppearanceReference() {
+  if (APPEARANCE.busy) return;
+  APPEARANCE.busy = true;
+  setAppearanceStatus("Loading reference image…");
+  try {
+    const picked = await pickAppearanceImageDataUrl();
+    if (!picked) { setAppearanceStatus("No reference image selected."); return; }
+    APPEARANCE.imageDataUrl = picked.dataUrl;
+    setAppearanceStatus(`Analysing ${picked.name}…`);
+    const body = {
+      image_data_url: picked.dataUrl,
+      reference_id: picked.referenceId || "",
+      use_llm: Boolean($("#appearanceUseLlm")?.checked),
+    };
+    const data = await api("/api/appearance/analyse", body);
+    APPEARANCE.analysis = data.analysis || null;
+    APPEARANCE.proposal = data.proposal || null;
+    APPEARANCE.report = data.report || null;
+    renderAppearanceProposal();
+    const n = (APPEARANCE.proposal?.patches || []).length;
+    const llm = data.llm?.available ? " Vision model observations included." : (body.use_llm && data.llm?.error ? ` Vision model unavailable: ${data.llm.error}` : "");
+    setAppearanceStatus(`Found ${n} reviewable appearance patch${n === 1 ? "" : "es"}.${llm}`);
+  } catch (error) {
+    console.error(error);
+    setAppearanceStatus(`Appearance analysis failed: ${error.message || error}`, "error");
+  } finally {
+    APPEARANCE.busy = false;
+  }
+}
+
+async function applyAppearanceProposal() {
+  if (APPEARANCE.busy) return;
+  const proposal = APPEARANCE.proposal;
+  if (!proposal) { toast("analyse a reference first", true); return; }
+  const accepted = [...document.querySelectorAll("[data-appearance-patch]:checked")]
+    .map((node) => node.dataset.appearancePatch).filter(Boolean);
+  if (!accepted.length) { toast("select at least one appearance patch", true); return; }
+  APPEARANCE.busy = true;
+  setAppearanceStatus("Applying selected appearance patches…");
+  try {
+    const data = await api("/api/appearance/apply", {
+      report_id: APPEARANCE.report?.id || "",
+      proposal,
+      accepted_ids: accepted,
+      expected_revision: REVISION,
+      label: "Apply reference appearance",
+    });
+    applyState(data);
+    setAppearanceStatus(`Applied ${accepted.length} appearance patch${accepted.length === 1 ? "" : "es"}. You can undo from History.`);
+    toast("reference appearance applied");
+  } catch (error) {
+    console.error(error);
+    setAppearanceStatus(`Apply failed: ${error.message || error}`, "error");
+    toast(error.message || "appearance apply failed", true);
+  } finally {
+    APPEARANCE.busy = false;
+  }
+}
+
+async function convertReferenceImage() {
+  if (IMAGE_BUILD.busy) return;
+  IMAGE_BUILD.busy = true;
+  const apply = $("#btnImageBuildApply");
+  if (apply) apply.disabled = true;
+  setImageBuildStatus("Loading reference image…");
+  try {
+    const picked = await pickAppearanceImageDataUrl();
+    if (!picked) { setImageBuildStatus("No reference image selected."); return; }
+    IMAGE_BUILD.picked = picked;
+    setImageBuildStatus(`Measuring ${picked.name}…`);
+    const data = await api("/api/image-build", {
+      image_data_url: picked.dataUrl,
+      reference_id: picked.referenceId || "",
+      name: picked.name || "Image reconstruction",
+      diameter_mm: 40,
+      max_parts: 24,
+    });
+    IMAGE_BUILD.result = data;
+    renderImageBuildSummary(data);
+    if (apply) apply.disabled = false;
+    const shape = data.outline?.shape || data.analysis?.subject?.shape || "unknown";
+    const n = (data.parts || []).length;
+    setImageBuildStatus(`Measured a ${shape} case and ${n} relief part${n === 1 ? "" : "s"}. Review, then load the design.`);
+  } catch (error) {
+    console.error(error);
+    setImageBuildStatus(`Image build failed: ${error.message || error}`, "error");
+  } finally {
+    IMAGE_BUILD.busy = false;
+  }
+}
+
+async function loadImageBuildDesign() {
+  if (IMAGE_BUILD.busy) return;
+  const picked = IMAGE_BUILD.picked;
+  if (!picked) { toast("convert a reference first", true); return; }
+  IMAGE_BUILD.busy = true;
+  setImageBuildStatus("Solving and committing the image-built design…");
+  try {
+    const data = await api("/api/image-build", {
+      image_data_url: picked.dataUrl,
+      reference_id: picked.referenceId || "",
+      name: picked.name || "Image reconstruction",
+      diameter_mm: 40,
+      max_parts: 24,
+      expected_revision: REVISION,
+      apply: true,
+    });
+    if (data.state) applyState(data.state);
+    setImageBuildStatus("Image-built design loaded. Undo from History if it does not match.");
+    toast("image-built design loaded");
+  } catch (error) {
+    console.error(error);
+    setImageBuildStatus(`Load failed: ${error.message || error}`, "error");
+    toast(error.message || "image build apply failed", true);
+  } finally {
+    IMAGE_BUILD.busy = false;
+  }
+}
+
+function setImageBuildStatus(text, tone = "") {
+  const node = $("#imageBuildStatus");
+  if (!node) return;
+  node.textContent = text;
+  node.dataset.tone = tone;
+}
+
+function renderImageBuildSummary(data) {
+  const box = $("#imageBuildSummary");
+  if (!box) return;
+  const analysis = data?.analysis || {};
+  const outline = data?.outline || {};
+  const parts = data?.parts || [];
+  const caseHex = analysis?.case?.hex || "#888";
+  const dialHex = analysis?.dial?.hex || "#333";
+  const shape = outline?.shape || analysis?.subject?.shape || "unknown";
+  const swatches = parts.slice(0, 8).map((part) =>
+    `<i title="${esc(part.id)}" style="width:14px;height:14px;border-radius:3px;border:1px solid #555;background:${esc(part.color || "#888")};display:inline-block"></i>`).join("");
+  box.innerHTML = `<div class="appearance-swatches" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:8px 0;">
+    <span style="display:inline-flex;align-items:center;gap:6px;"><i style="width:18px;height:18px;border-radius:4px;border:1px solid #555;background:${esc(caseHex)};display:inline-block"></i><small>case ${esc(caseHex)}</small></span>
+    <span style="display:inline-flex;align-items:center;gap:6px;"><i style="width:18px;height:18px;border-radius:4px;border:1px solid #555;background:${esc(dialHex)};display:inline-block"></i><small>dial ${esc(dialHex)}</small></span>
+    <small>silhouette: ${esc(shape)} · relief parts: ${parts.length}</small>
+  </div>${swatches ? `<div style="display:flex;gap:4px;align-items:center;margin-bottom:6px;">${swatches}<small style="margin-left:6px">detected dial regions</small></div>` : ""}
+  <div class="empty-note">Measured silhouette and colours are visual evidence only. Width is inferred at 40 mm unless you supply a scale.</div>`;
+}
+
 async function describeFromReference() {
   if (!CHAT.attachments.length) {
     const id = REFERENCE.selected || REFERENCE.items[0]?.id || "";
@@ -1789,7 +2055,8 @@ async function loadLibrary(force = false) {
       api("/api/starters"), api("/api/designs"),
     ]);
     LIBRARY.starters = starters.starters || [];
-    LIBRARY.benchmarks = starters.benchmarks || [];
+    LIBRARY.benchmarksRaw = starters.benchmarks;
+    LIBRARY.benchmarks = Array.isArray(starters.benchmarks) ? starters.benchmarks : [];
     LIBRARY.designs = designs.designs || [];
     LIBRARY.loaded = true;
   } catch (error) {
@@ -1848,6 +2115,7 @@ function renderMyDesigns() {
       : "No previous design to return to";
   }
 
+  const retry = `<button class="btn small" data-library-retry="1" type="button">Retry load</button>`;
   if (!LIBRARY.loaded && !LIBRARY.loading) {
     startersBox.innerHTML = `<div class="empty-note">Open this workspace to load the starters.</div>`;
     if (benchmarkBox) benchmarkBox.innerHTML = "";
@@ -1855,14 +2123,19 @@ function renderMyDesigns() {
     startersBox.innerHTML = `<div class="empty-note">Loading starters…</div>`;
     if (benchmarkBox) benchmarkBox.innerHTML = `<div class="empty-note">Loading benchmarks…</div>`;
   } else if (LIBRARY.error) {
-    startersBox.innerHTML = `<div class="empty-note">Starters unavailable: ${esc(LIBRARY.error)}</div>`;
-    if (benchmarkBox) benchmarkBox.innerHTML = "";
+    startersBox.innerHTML = `<div class="empty-note">Starters unavailable: ${esc(LIBRARY.error)}. If you just updated the code, restart the WatchCAD server. ${retry}</div>`;
+    if (benchmarkBox) benchmarkBox.innerHTML = `<div class="empty-note">Benchmarks unavailable because the starter catalogue did not load. ${retry}</div>`;
   } else {
-    startersBox.innerHTML = LIBRARY.starters.map(starterCard).join("");
+    startersBox.innerHTML = LIBRARY.starters.length
+      ? LIBRARY.starters.map(starterCard).join("")
+      : `<div class="empty-note">No starters returned by the server. Restart the WatchCAD server and retry. ${retry}</div>`;
     if (benchmarkBox) {
+      const stale = LIBRARY.loaded && !Array.isArray(LIBRARY.benchmarksRaw);
       benchmarkBox.innerHTML = LIBRARY.benchmarks.length
         ? LIBRARY.benchmarks.map(starterCard).join("")
-        : `<div class="empty-note">No advanced benchmarks available.</div>`;
+        : `<div class="empty-note">${stale
+            ? "Benchmarks are missing from the server response. This usually means an old WatchCAD server is still running; restart it, then retry."
+            : "No advanced benchmarks available from this server."} ${retry}</div>`;
     }
   }
 
@@ -7967,6 +8240,9 @@ function onGlobalClick(event) {
   if (event.target.closest("[data-fullscreen]")) { toggleFullscreen(); return; }
   if (event.target.closest("[data-screenshot]")) { screenshotView(); return; }
 
+  const retryLibrary = event.target.closest("[data-library-retry]");
+  if (retryLibrary) { LIBRARY.loaded = false; LIBRARY.error = ""; loadLibrary(true); return; }
+
   const createDesign = event.target.closest("[data-library-create]");
   if (createDesign) { createDesignFromStarter(createDesign.dataset.libraryCreate); return; }
   const briefDesign = event.target.closest("[data-library-brief]");
@@ -8266,7 +8542,11 @@ function switchTab(name) {
   if (name === "critic" && !CRITIC.report && !CRITIC.loading) refreshCritic();
   if (name === "references") ensureReferences();
   if (name === "movement" && !MOVEMENT.catalog) loadMovementCatalog();
-  if (ENGINEERING_VIEWS.includes(name)) loadEngineeringViews(name);
+  if (ENGINEERING_VIEWS.includes(name)) {
+    // Paint whatever is already cached, then refresh only the missing reports.
+    renderEngineeringViews();
+    loadEngineeringViews(name);
+  }
 }
 
 /* --------------------------------------------------------------- viewer */
@@ -8357,6 +8637,7 @@ const V = {
   ready: false,
   hidden: new Set(),
   hiddenParts: new Set(),
+  gearsAutoHidden: new Set(),
   highlightParts: new Set(),
   selectedComponent: null,
   selected: null,
@@ -8817,6 +9098,13 @@ function setViewFromHash() {
 
 function setView(name) {
   V.isolate = null;
+  // The automatic rotor is the outermost caseback layer and hides most of the
+  // gear train.  Stand it aside only for the dedicated movement view, and put
+  // back exactly what that view removed when switching away.
+  if (V.gearsAutoHidden?.size) {
+    for (const part of V.gearsAutoHidden) V.hiddenParts.delete(part);
+    V.gearsAutoHidden.clear();
+  }
   if (name === "dial" || name === "front") {
     V.yaw = -Math.PI / 2; V.pitch = 1.535;
   } else if (name === "rear") {
@@ -8833,8 +9121,17 @@ function setView(name) {
     V.yaw = 0; V.pitch = 0.16;
   } else if (name === "gears") {
     V.isolate = new Set(["Movement", "Complications"]);
-    V.yaw = -1.05;
-    V.pitch = 1.18;
+    for (const part of (V.mesh?.ranges || []).map((range) => range.name)) {
+      if (part === "rotor" || part === "rotor_hub") {
+        if (!V.hiddenParts.has(part)) V.gearsAutoHidden.add(part);
+        V.hiddenParts.add(part);
+      }
+    }
+    // Look at the caseback side of the movement: the mainplate is now the
+    // dial-side foundation, so a view from below is what actually exposes the
+    // wheel train and the bridges that carry it.
+    V.yaw = -0.95;
+    V.pitch = -1.08;
     setExplodeValue(Math.max(V.explode * 100, 85), false);
   } else if (name === "layers") {
     V.yaw = -Math.PI / 2;

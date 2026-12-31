@@ -14,6 +14,9 @@ tooth geometry.  Those limits are part of every catalogue entry.
 
 from __future__ import annotations
 
+import math
+
+from . import shapes
 from .schema import FIELDS, Spec, new_spec
 from .watch_research import DOCUMENTED, PROFILES, SOURCES
 
@@ -72,6 +75,16 @@ _INFERRED_EXTRAS = {
     "jacob-opera-vantara": {
         "case.thickness_mm": 20.0, "movement.width_mm": 37.0,
         "movement.beat_rate_bph": 21600,
+        # Presentation envelope for the domed sapphire and deep dial stage.
+        # The overall 20 mm thickness is the published datum; the split
+        # between the metal case band and the high domed crystal is inferred
+        # from public photographs and is not a factory drawing.
+        "case.crystal_type": "domed",
+        "case.crystal_thickness_mm": 1.2,
+        "case.crystal_dome_height_mm": 5.5,
+        "dial.thickness_mm": 0.45,
+        "hands.stack_height_mm": 1.10,
+        "hands.thickness_mm": 0.28,
     },
     "jacob-opera-godfather": {"movement.width_mm": 37.0},
     "omega-speedmaster-31030425001001": {"movement.width_mm": 33.0},
@@ -85,26 +98,119 @@ _INFERRED_EXTRAS = {
 _VISUAL_ONLY = {
     "jacob-opera-vantara": {
         "case.material": (
-            "unspecified",
-            "neutral rendering only; published case-metal reports conflict",
+            "18k rose gold",
+            "visual fidelity choice; published case-metal reports conflict (rose gold vs white gold) and this is not a material certificate",
+        ),
+        "case.finish": (
+            "polished",
+            "visual fidelity choice for the gem-set Opera case; not a factory finish certificate",
+        ),
+        "case.caseback": (
+            "screw-down exhibition",
+            "visual fidelity choice to expose the movement/platform; caseback construction is not documented",
+        ),
+        "hands.material": (
+            "gold",
+            "visual fidelity choice for the reported gold/green elephant motif; hand sculpture is not reproduced",
+        ),
+        "hands.style": (
+            "leaf",
+            "visual fidelity choice for the emerald leaf hands over the green medallion; remains an ordinary editable hand-style field",
+        ),
+        "strap.color": (
+            "#17603c",
+            "visual fidelity choice; published photographs show the Vantara on a wide green alligator strap and the colour is not a material certificate",
+        ),
+        "strap.width_mm": (
+            22.0,
+            "visual fidelity choice for the wide integrated alligator strap between the short lugs; not a published dimension",
+        ),
+    },
+    "omega-speedmaster-31030425001001": {
+        "hands.material": (
+            "white lacquer",
+            "visual fidelity choice: the Moonwatch's baton hands are white with lume, not polished steel",
+        ),
+    },
+    "patek-nautilus-5711": {
+        "case.profile": (
+            "faceted",
+            "visual fidelity choice: a 16-sided revolution approximates the rounded porthole silhouette; the kernel has no true cushion profile",
+        ),
+        "case.facet_count": (
+            16, "visual fidelity choice for the porthole silhouette"),
+        "dial.date_window": (
+            True,
+            "visual fidelity choice: the 5711 carries a date aperture at 3 o'clock",
+        ),
+        "dial.lume_color": (
+            "cream",
+            "visual fidelity choice: the 5711 markers and hands carry warm white lume, not green",
+        ),
+        "case.caseback": (
+            "screw-down exhibition",
+            "visual fidelity choice: the 5711/1A has a sapphire exhibition caseback; construction is otherwise documented as screw-down",
+        ),
+    },
+    "ap-royal-oak-15500": {
+        "dial.date_window": (
+            True,
+            "visual fidelity choice: the 15500 carries a date aperture at 3 o'clock",
+        ),
+        "dial.lume_color": (
+            "cream",
+            "visual fidelity choice: the 15500 markers and hands carry white lume, not green",
+        ),
+        "case.caseback": (
+            "screw-down exhibition",
+            "visual fidelity choice: the 15500ST has a sapphire exhibition caseback; construction is otherwise documented as screw-down",
         ),
     },
 }
 
+# Presentation outline for cases whose silhouette is not a circle.  The
+# geometry kernel revolves a profile, so a real plan shape is supplied as a
+# normalised point loop and lofted.  It is a visual silhouette, not a licensed
+# mould drawing.
+_OUTLINE_SHAPES = {
+    "patek-nautilus-5711": "nautilus",
+    "ap-royal-oak-15500": "octagon",
+}
+
+# The reference Moonwatch is time-only (no date).  This variant adds the date
+# aperture and quick-set date adjuster the brief asked for; it is flagged
+# visual-only so it is never mistaken for a factory Moonwatch specification.
+_DATE_VARIANTS = {
+    "omega-speedmaster-31030425001001": {
+        "position": "4.5",
+        "note": ("visual-only variant: the cited Moonwatch reference has no "
+                 "date; this study adds a 4:30 aperture and a 10 o'clock "
+                 "quick-set date corrector as requested"),
+    },
+}
+
+
 _UNKNOWN_NOTES = {
     "jacob-opera-vantara": (
-        "One-off Jacob & Co. Opera Vantara research study. Published: 49 mm case, "
-        "green gem-set camouflage motif, central triple-axis flying tourbillon, "
-        "music box, manual winding and 50 h reserve. Calibre designation and case "
-        "metal conflict between publications and are not applied. The case is "
-        "rendered in a neutral unspecified metal for visual study only. The "
-        "study places the tourbillon centrally, uses twin tilted music-box "
-        "cylinders, an off-centre 12 o'clock time dial and a flat green "
-        "camouflage motif; no figurines, animals, logos or gem setting are "
-        "reproduced. Thickness, beat rate, jewels and internal tooth counts "
-        "are not published; "
-        "kernel defaults or schematic geometry must not be read as factory data. "
-        "The Opera Godfather calibre is not assumed identical."
+        "One-off Jacob & Co. Opera Vantara research study. Published: 49 mm x 20 mm case, "
+        "green gem-set camouflage motif (397 stones reported; 21.98 ct reported), "
+        "central Anant figurine on a golden throne flanked by a lion and Bengal tiger, "
+        "time subdial at 12 o'clock with elephant motif/\"Ventura\" text reported, "
+        "piano left of the subdial with a Bengal tiger emerging, triple-axis flying "
+        "tourbillon at 6 o'clock, twin 20° tilted diamond-set music barrels, ~30 s melody "
+        "activated by a pusher at 10 o'clock, manual winding, 50 h reserve, and green "
+        "leather strap. Calibre designation (JCFM04 vs JCFM0F) and case metal (rose gold vs "
+        "white gold) conflict between publications. Rose gold is used here as a visual-"
+        "fidelity choice only; it is not a material certificate. The dial tableau is a "
+        "visual-only, fully volumetric 3-D reference-guided sculpt (throne figure, "
+        "elephant-head medallion crest, camo grand piano with white tiger, tawny lion on "
+        "a dense camo plaque, spherical rose-gold tourbillon cage, exposed skeleton "
+        "movement details and twin pavé drums) with no logos/wordmarks, no certified gem "
+        "setting and no likeness claim. The domed sapphire and dial-stage "
+        "elevations are inferred from public photographs rather than a factory drawing. "
+        "Thickness beyond the reported 20 mm, beat rate, jewels and internal tooth counts "
+        "are not published; kernel defaults/schematic geometry must not be read as factory "
+        "data. The Opera Godfather calibre is not assumed identical."
     ),
     "jacob-opera-godfather": (
         "Jacob & Co. Opera Godfather OP110.40.AG.AA.A research study from official "
@@ -115,20 +221,24 @@ _UNKNOWN_NOTES = {
     "omega-speedmaster-31030425001001": (
         "OMEGA Speedmaster Moonwatch 310.30.42.50.01.001 research study from the "
         "official product sheet. Chronograph function is documented; column-wheel "
-        "layout and individual tooth counts are not, and remain hypotheses."
+        "layout and individual tooth counts are not, and remain hypotheses. The "
+        "cited Moonwatch reference has no date; this starter adds a visual-only "
+        "date aperture at 4:30 and a 10 o'clock quick-set corrector because the "
+        "brief asked for them."
     ),
     "patek-nautilus-5711": (
         "Patek Philippe Nautilus 5711/1A-014 research study. Case dimensions come "
         "from the public 5711/1P anniversary technical sheet and are marked as "
-        "reference-family evidence in the research report. The kernel cannot "
-        "boolean-cut the Nautilus case or model its integrated bracelet as one "
-        "continuous solid."
+        "reference-family evidence in the research report. The cushion case is a "
+        "lofted presentation silhouette from a normalised outline, not a licensed "
+        "mould drawing; the integrated bracelet is two presentation arms, not one "
+        "continuous pierced solid."
     ),
     "ap-royal-oak-15500": (
         "Audemars Piguet Royal Oak 15500ST research study from official dimensions "
-        "and calibre data. The kernel approximates the octagonal case with an "
-        "eight-segment faceted revolution and does not reproduce Grande "
-        "Tapisserie texture, bezel screws or an integrated one-piece bracelet."
+        "and calibre data. The octagonal case/bezel is a lofted presentation "
+        "outline with applied screws, not a boolean-cut block; the Grande "
+        "Tapisserie texture and a one-piece integrated bracelet are not reproduced."
     ),
 }
 
@@ -158,11 +268,35 @@ def _research_spec(model_id: str, name: str | None = None) -> Spec:
         spec.set(path, value, tag="visual_only",
                  source=str(spec.get("meta.source_url") or ""),
                  note=note)
+    outline_shape = _OUTLINE_SHAPES.get(model_id)
+    if outline_shape:
+        points = [[round(x, 8), round(y, 8)]
+                  for x, y in shapes.named(outline_shape)]
+        spec.set("case.outline",
+                 {"shape": outline_shape, "points": points},
+                 tag="visual_only",
+                 source=str(spec.get("meta.source_url") or ""),
+                 note=("presentation silhouette lofted from a normalised outline; "
+                       "not a licensed mould drawing"))
     comps = _COMPLICATIONS.get(model_id, {})
     if comps:
         spec.set("movement.complications", comps, tag="sourced",
                  source=str(spec.get("meta.source_url") or ""),
                  note="functional mapping only; internal geometry is not published")
+    date_variant = _DATE_VARIANTS.get(model_id)
+    if date_variant:
+        merged = dict(spec.get("movement.complications") or {})
+        merged["date"] = {}
+        spec.set("movement.complications", merged, tag="visual_only",
+                 source=str(spec.get("meta.source_url") or ""),
+                 note=date_variant["note"])
+        spec.set("dial.date_window", True, tag="visual_only",
+                 source=str(spec.get("meta.source_url") or ""),
+                 note=date_variant["note"])
+        spec.set("dial.date_window_position", date_variant["position"],
+                 tag="visual_only",
+                 source=str(spec.get("meta.source_url") or ""),
+                 note=date_variant["note"])
     spec.set("meta.notes", _UNKNOWN_NOTES[model_id], tag="sourced",
              source=str(spec.get("meta.source_url") or ""),
              note="explicit research limits")
@@ -177,8 +311,96 @@ def opera_godfather(name: str | None = None) -> Spec:
     return _research_spec("jacob-opera-godfather", name)
 
 
+def _capsule_points(length: float, width: float,
+                    segments: int = 10) -> list[list[float]]:
+    """Fixed-count rounded-rectangle loop for a lofted lug section."""
+    radius = max(1e-4, width / 2.0)
+    half = max(1e-4, length / 2.0 - radius)
+    points: list[list[float]] = []
+    for index in range(segments + 1):
+        angle = -math.pi / 2.0 + math.pi * index / segments
+        points.append([half + radius * math.cos(angle),
+                       radius * math.sin(angle)])
+    for index in range(segments + 1):
+        angle = math.pi / 2.0 + math.pi * index / segments
+        points.append([-half + radius * math.cos(angle),
+                       radius * math.sin(angle)])
+    return points
+
+
+def _speedmaster_lug_features(spec: Spec) -> dict:
+    """Author the Moonwatch's four lugs and spring bars as B-rep features.
+
+    The public product sheet gives the 42 mm case, 47.5 mm lug-to-lug and
+    20 mm lug width.  Each lug is a real loft through four measured-width
+    sections with an arched centre-line, then rotated into place; the spring
+    bars are analytic cylinders.  This is exact editable CAD, not the mesh
+    kernel's swept presentation approximation, and it exercises the loft
+    primitive through the same STEP path as every other feature document.
+    """
+    diameter = float(spec.get("case.diameter_mm") or 42.0)
+    lug_to_lug = float(spec.get("case.lug_to_lug_mm") or 47.5)
+    lug_width = float(spec.get("case.lug_width_mm") or 20.0)
+    root_y = diameter / 2.0 - 1.0
+    tip_y = lug_to_lug / 2.0 - 0.25
+    length = max(1.0, tip_y - root_y)
+    features: dict[str, dict] = {}
+    lug_index = 0
+    for side, suffix in ((1.0, "upper"), (-1.0, "lower")):
+        for lx, hand in ((-1.0, "left"), (1.0, "right")):
+            lug_index += 1
+            # Keep the canonical ``lug`` name first: the verifier and the
+            # component map look for that exact part, while the other three
+            # lugs carry a stable suffix.
+            feature_id = "lug" if lug_index == 1 else f"lug_{lug_index}"
+            sections = []
+            for fraction in (0.0, 0.35, 0.7, 1.0):
+                width = 8.2 - 2.6 * fraction
+                thickness = 3.1 - 0.85 * fraction
+                arch = 0.40 * math.sin(math.pi * fraction) + 0.12 * fraction
+                points = _capsule_points(width, thickness)
+                # The local +Y axis becomes world +Z for the +Y lug and the
+                # mirror of that for the -Y lug, so move each section by the
+                # signed arch and let the loft describe the curved top.
+                points = [[x, y - side * arch] for x, y in points]
+                sections.append({"z_mm": round(length * fraction, 4),
+                                 "points": [[round(x, 5), round(y, 5)]
+                                            for x, y in points]})
+            features[feature_id] = {
+                "id": feature_id, "kind": "loft",
+                "parameters": {"sections": sections, "ruled": False},
+                "role": "case", "material": "steel", "color": "#c9ced6",
+                "note": ("analytic Moonwatch lug lofted through four sections; "
+                         "public 42 mm / 47.5 mm / 20 mm envelope"),
+                "transform": {
+                    "position_mm": [lx * lug_width / 4.0,
+                                    side * root_y, 2.72],
+                    "rotation_deg": [-90.0 * side, 0.0, 0.0],
+                },
+            }
+        bar_id = "spring_bar" if suffix == "upper" else "spring_bar_2"
+        features[bar_id] = {
+            "id": bar_id, "kind": "disc",
+            "parameters": {"radius_mm": 0.45,
+                           "height_mm": lug_width + 0.4},
+            "role": "case", "material": "spring", "color": "#8d949c",
+            "note": "analytic spring bar spanning the lug width",
+            "transform": {
+                "position_mm": [-(lug_width + 0.4) / 2.0,
+                                side * (lug_to_lug / 2.0 - 1.1), 3.0],
+                "rotation_deg": [0.0, 90.0, 0.0],
+            },
+        }
+    return features
+
+
 def speedmaster_moonwatch(name: str | None = None) -> Spec:
-    return _research_spec("omega-speedmaster-31030425001001", name)
+    spec = _research_spec("omega-speedmaster-31030425001001", name)
+    spec.set("custom.features", _speedmaster_lug_features(spec),
+             tag="inferred",
+             note=("analytic B-rep lugs/spring bars from the published 42 mm / "
+                   "47.5 mm / 20 mm envelope; not factory CAD"))
+    return spec
 
 
 def nautilus_5711(name: str | None = None) -> Spec:
@@ -661,13 +883,15 @@ ALL_BUILDERS = {**BUILDERS, **BENCHMARK_BUILDERS, **LEGACY_BUILDERS}
 _STARTER_META = {
     "jacob-opera-vantara": {
         "tagline": "Jacob & Co. · research study",
-        "description": ("49 mm green gem-set Opera platform with a schematic "
-                        "triple-axis tourbillon and music box. Conflicting "
-                        "calibre and case-metal reports are not applied."),
-        "tags": ["49 mm", "Triple-axis tourbillon", "Music box", "Uncertain calibre"],
+        "description": ("49 mm Vantara study with a tall domed sapphire, camo-set case "
+                        "flanks and bezel, 12 o'clock time subdial, 6 o'clock triple-axis "
+                        "tourbillon, twin tilted music barrels and a volumetric throne/piano/"
+                        "lion/tiger scene."),
+        "tags": ["49 mm", "Green camo", "Tourbillon at 6", "Music box"],
         "prompt": ("Start from the publicly documented Jacob & Co. Opera Vantara: "
-                   "49 mm case, green gem-set motif, triple-axis flying tourbillon "
-                   "and music box. Do not invent unpublished specifications."),
+                   "49 mm green camo case/dial, 12 o'clock subdial, 6 o'clock triple-axis "
+                   "flying tourbillon, twin 20° tilted music barrels, green strap. "
+                   "Do not invent unpublished specifications."),
     },
     "jacob-opera-godfather": {
         "tagline": "Jacob & Co. · documented reference",

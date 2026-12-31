@@ -245,6 +245,32 @@
                 <button id="btnVariations" class="btn small primary">Generate alternatives</button>
               </div>
               <div id="designVariations" class="design-variations"></div>
+              <div id="appearancePanel" class="appearance-panel" aria-label="Reference appearance replication">
+                <div class="design-section-head">
+                  <span>Replicate appearance</span>
+                  <button id="btnAppearanceAnalyse" class="btn small" type="button">Analyse reference</button>
+                </div>
+                <p class="design-note">Extracts visible case/dial/strap colours from the first reference image. It never invents dimensions or hidden mechanisms. Review every patch before applying.</p>
+                <label class="intel-check"><input id="appearanceUseLlm" type="checkbox"> also ask configured vision model (optional)</label>
+                <div id="appearanceStatus" class="intel-status" aria-live="polite">No appearance analysis yet.</div>
+                <div id="appearancePreview" class="appearance-preview"></div>
+                <div id="appearancePatches" class="intel-findings" aria-live="polite"></div>
+                <div class="design-actions">
+                  <button id="btnAppearanceApply" class="btn small primary" type="button" disabled>Apply selected appearance</button>
+                </div>
+              </div>
+              <div id="imageBuildPanel" class="appearance-panel" aria-label="Build a design from a reference image">
+                <div class="design-section-head">
+                  <span>Build from image</span>
+                  <button id="btnImageBuild" class="btn small primary" type="button">Convert reference</button>
+                </div>
+                <p class="design-note">Measures the case silhouette and palette, authors low-relief details from salient dial regions, then solves the result. A single photo has no scale bar, so review the inferred 40 mm width.</p>
+                <div id="imageBuildStatus" class="intel-status" aria-live="polite">No image build yet.</div>
+                <div id="imageBuildSummary" class="intel-findings" aria-live="polite"></div>
+                <div class="design-actions">
+                  <button id="btnImageBuildApply" class="btn small primary" type="button" disabled>Load this design</button>
+                </div>
+              </div>
               <section class="intel-section" aria-label="Watch research and mechanism synthesis">
                 <div class="design-section-head">
                   <span>Research &amp; mechanism</span>
@@ -612,6 +638,7 @@
                       <option value="low">Low · integrated GPU</option>
                       <option value="medium">Medium · interactive</option>
                       <option value="high">High · presentation</option>
+                      <option value="ultra">Ultra · photo (2K / 4K shadow)</option>
                     </select>
                   </label>
                   <label>Backdrop
